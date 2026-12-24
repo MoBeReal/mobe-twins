@@ -25,10 +25,20 @@ use crate::theme::{self, ThemeChoice};
 use crate::{APP_NAME, ICON_PNG, Progress, decode_png, export, widgets};
 use results::{Results, Row, Sort, Tab};
 
+/// A folder to scan.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Folder {
+    path: PathBuf,
+    /// "Never remove from here": its files are compared, but can't be ticked or removed.
+    protected: bool,
+}
+
 /// Saved between runs.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
+    /// The protected folders. They stay on the list until they are taken off it.
+    protected_folders: Vec<PathBuf>,
     exact: bool,
     names: bool,
     photos: bool,
@@ -45,6 +55,8 @@ struct Settings {
     remove_empty_folders: bool,
     /// The previews in the Compare view scroll as one.
     scroll_together: bool,
+    /// Groups with files in protected folders only are not shown.
+    hide_protected: bool,
     /// Closing the window hides it to the tray instead of quitting.
     close_to_tray: bool,
     theme: ThemeChoice,
@@ -53,6 +65,7 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            protected_folders: Vec::new(),
             exact: true,
             names: true,
             photos: false,
@@ -65,6 +78,7 @@ impl Default for Settings {
             hide_exact_in_names: true,
             remove_empty_folders: true,
             scroll_together: true,
+            hide_protected: true,
             close_to_tray: true,
             theme: ThemeChoice::System,
         }
@@ -139,7 +153,8 @@ pub struct App {
     memory: Arc<photos::Memory>,
     job: Option<Job>,
     next_id: u64,
-    folder: Option<PathBuf>,
+    /// The folders to scan, in the order they were added.
+    folders: Vec<Folder>,
     results: Option<Results>,
     ticked: HashSet<usize>,
     tab: Tab,
@@ -171,7 +186,8 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, folder: Option<PathBuf>, listener: Option<Listener>) -> Self {
         theme::install_fonts(&cc.egui_ctx);
-        let settings = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
+        let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
+        let folders = settings.protected_folders.iter().map(|p| Folder { path: p.clone(), protected: true }).collect();
         let (rgba, width, height) = decode_png(ICON_PNG);
         let image = egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba);
         let (tx, rx) = channel();
@@ -209,7 +225,7 @@ impl App {
             )),
             job: None,
             next_id: 0,
-            folder: None,
+            folders,
             results: None,
             ticked: HashSet::new(),
             tab: Tab::Exact,
@@ -230,7 +246,7 @@ impl App {
             previews: compare::Previews::new(),
         };
         if let Some(folder) = folder {
-            app.scan(&cc.egui_ctx, folder);
+            app.scan_only(&cc.egui_ctx, folder);
         }
         app
     }
@@ -273,8 +289,99 @@ impl App {
         self.job.as_ref().is_some_and(|j| j.kind == JobKind::Remove)
     }
 
-    fn scan(&mut self, ctx: &egui::Context, folder: PathBuf) {
+    fn scanning(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| j.kind == JobKind::Scan)
+    }
+
+    /// Scans this folder together with the protected ones, in place of the other folders.
+    fn scan_only(&mut self, ctx: &egui::Context, folder: PathBuf) {
         if self.removing() {
+            return;
+        }
+        self.folders.retain(|f| f.protected);
+        self.put_on_list(folder);
+        self.scan(ctx);
+    }
+
+    /// Adds folders to the list. The first ones are scanned right away. After that it waits for
+    /// a click on "Scan", so that more folders can be added first.
+    fn add_folders(&mut self, ctx: &egui::Context, folders: Vec<PathBuf>) {
+        if self.removing() || folders.is_empty() {
+            return;
+        }
+        let first = self.folders.iter().all(|f| f.protected);
+        let added = folders.into_iter().filter(|f| self.put_on_list(f.clone())).count();
+        if added == 0 {
+            self.message = Some("That folder is already on the list.".into());
+        } else if first {
+            self.scan(ctx);
+        } else {
+            self.stop_scan();
+            self.message = Some(format!("{} added. Click Scan when the list is complete.", count(added, "folder")));
+        }
+    }
+
+    /// False if the folder was on the list already.
+    fn put_on_list(&mut self, folder: PathBuf) -> bool {
+        let folder = std::path::absolute(&folder).unwrap_or(folder);
+        let same = |f: &Folder| scan::is_inside(&f.path, &folder) && scan::is_inside(&folder, &f.path);
+        if self.folders.iter().any(same) {
+            return false;
+        }
+        // Taken off the list and added again: still protected in the results that are shown.
+        let protected = self.results.as_ref().is_some_and(|r| r.protects(&folder));
+        self.folders.push(Folder { path: folder, protected });
+        self.remember_protected();
+        true
+    }
+
+    /// Takes a folder off the list. Results that are shown stay as they are, and so does the
+    /// protection of the files in them.
+    fn drop_folder(&mut self, n: usize) {
+        if self.removing() {
+            return;
+        }
+        self.folders.remove(n);
+        self.remember_protected();
+        self.stop_scan();
+    }
+
+    /// Turns "Never remove from here" on or off. This also counts for the results that are shown.
+    fn protect(&mut self, n: usize, on: bool) {
+        if self.removing() {
+            return;
+        }
+        self.folders[n].protected = on;
+        self.remember_protected();
+        if let Some(results) = &mut self.results {
+            results.protect(&self.folders[n].path, on);
+            self.ticked.retain(|&i| !results.is_protected(i));
+            self.rows_changed = true;
+        }
+    }
+
+    fn remember_protected(&mut self) {
+        // Settings are saved as text, which a few odd names can't be.
+        let kept = self.folders.iter().filter(|f| f.protected && f.path.to_str().is_some());
+        self.settings.protected_folders = kept.map(|f| f.path.clone()).collect();
+    }
+
+    fn stop_scan(&mut self) {
+        if self.scanning() {
+            self.cancel();
+            self.message = Some("Scan stopped, because the folders changed.".into());
+        }
+    }
+
+    /// The results were made with other folders than those on the list now.
+    fn folders_changed(&self) -> bool {
+        self.results.as_ref().is_some_and(|r| {
+            r.roots.len() != self.folders.len() || self.folders.iter().any(|f| !r.roots.contains(&f.path))
+        })
+    }
+
+    fn scan(&mut self, ctx: &egui::Context) {
+        if self.removing() || self.folders.is_empty() {
             return;
         }
         self.message = None;
@@ -285,19 +392,20 @@ impl App {
         self.comparing = false;
         self.previews.clear();
         self.scrolls.clear();
-        self.folder = Some(folder.clone());
+        let folders = self.folders.iter().map(|f| f.path.clone()).collect();
         let settings = self.settings.clone();
         let memory = self.memory.clone();
-        self.start(ctx, JobKind::Scan, move |cancel, progress| run_scan(folder, &settings, &memory, cancel, progress));
+        self.start(ctx, JobKind::Scan, move |cancel, progress| run_scan(folders, &settings, &memory, cancel, progress));
     }
 
-    /// Back to the start: no folder, no results. Nothing on the disk changes.
+    /// Back to the start: no results, and only the protected folders on the list. Nothing on
+    /// the disk changes.
     fn clear_results(&mut self) {
         if self.removing() {
             return;
         }
         self.cancel();
-        self.folder = None;
+        self.folders.retain(|f| f.protected);
         self.results = None;
         self.ticked.clear();
         self.rows.clear();
@@ -342,17 +450,25 @@ impl App {
     fn remove_ticked(&mut self, ctx: &egui::Context) {
         let Some(results) = &self.results else { return };
         let files = results.files.clone();
-        let root = results.root.clone();
+        // Both ways to write them, because a folder can be reached through another one.
+        let roots: Vec<PathBuf> = results.roots.iter().chain(&results.real_roots).cloned().collect();
+        let protected_files = results.protected_files.clone();
+        let protected_folders = results.protected.clone();
         let empty_folders = self.settings.remove_empty_folders;
         let groups = results.protected_groups();
         let ticked = std::mem::take(&mut self.ticked);
         self.start(ctx, JobKind::Remove, move |_, progress| {
             let total = ticked.len() as u64;
-            let mut removal = remove::remove(&files, &groups, &ticked, remove::to_recycle_bin, |n| {
+            // Such files can't be ticked. This is the last check, on where they really are.
+            let protected = |i: usize| {
+                let real = scan::real_path(&files[i].path);
+                protected_files.contains(&i) || protected_folders.iter().any(|p| scan::is_inside(&real, p))
+            };
+            let mut removal = remove::remove(&files, &groups, &ticked, protected, remove::to_recycle_bin, |n| {
                 progress(Progress { stage: "Moving to the Recycle Bin", done: n as u64, total, bytes: false });
             });
             if empty_folders {
-                remove::remove_empty_folders(&root, &files, &mut removal, remove::to_recycle_bin);
+                remove::remove_empty_folders(&roots, &files, &mut removal, remove::to_recycle_bin);
             }
             Outcome::Removed(removal)
         });
@@ -366,11 +482,16 @@ impl App {
             self.job = None;
             self.rows_changed = true;
             match outcome {
-                Outcome::Scanned(results) => {
+                Outcome::Scanned(mut results) => {
+                    for f in self.folders.iter().filter(|f| f.protected) {
+                        results.protect(&f.path, true);
+                    }
                     // Stay on the same tab if there is something on it.
-                    if results.groups(self.tab) == 0 {
+                    let s = &self.settings;
+                    let shown = |t| results.visible(t, s.hide_exact_in_names, s.hide_protected).len();
+                    if shown(self.tab) == 0 {
                         let mut tabs = Tab::ALL.into_iter();
-                        self.tab = tabs.find(|t| results.groups(*t) > 0).unwrap_or(match &self.settings {
+                        self.tab = tabs.find(|t| shown(*t) > 0).unwrap_or(match &self.settings {
                             s if s.exact => Tab::Exact,
                             s if s.names => Tab::Names,
                             _ => Tab::Photos,
@@ -431,7 +552,7 @@ impl App {
                 Wake::Remote(request) => {
                     self.show_window(ctx);
                     if let Some(folder) = request.folder {
-                        self.scan(ctx, folder.into());
+                        self.scan_only(ctx, folder.into());
                     }
                 }
             }
@@ -479,19 +600,23 @@ impl App {
         results.forget(&removal.removed.into_iter().collect());
     }
 
-    fn choose_folder(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let mut dialog = rfd::FileDialog::new().set_title("Choose the folder to check").set_parent(frame);
-        if let Some(folder) = &self.folder {
-            dialog = dialog.set_directory(folder);
+    fn choose_folders(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let mut dialog = rfd::FileDialog::new().set_title("Choose one or more folders to check").set_parent(frame);
+        if let Some(folder) = self.folders.last() {
+            // Next to the last one, where the other folders often are.
+            dialog = dialog.set_directory(folder.path.parent().unwrap_or(&folder.path));
         }
-        if let Some(folder) = dialog.pick_folder() {
-            self.scan(ctx, folder);
+        if let Some(folders) = dialog.pick_folders() {
+            self.add_folders(ctx, folders);
         }
     }
 
     fn save_csv(&mut self, frame: &eframe::Frame) {
         let Some(results) = &self.results else { return };
-        let name = results.root.file_name().map_or("drive".into(), |n| n.to_string_lossy());
+        let mut name = results.roots[0].file_name().map_or("drive".into(), |n| n.to_string_lossy().into_owned());
+        if results.roots.len() > 1 {
+            name += &format!(" and {}", count(results.roots.len() - 1, "other folder"));
+        }
         let Some(path) = rfd::FileDialog::new()
             .set_title("Save the list")
             .set_parent(frame)
@@ -534,11 +659,13 @@ impl App {
             ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
         };
         ui.add_enabled_ui(!self.removing(), |ui| {
-            if wide(ui, "Choose folder…", self.folder.is_none()) {
-                self.choose_folder(&ctx, frame);
+            let nothing_to_check = self.folders.iter().all(|f| f.protected);
+            if wide(ui, if self.folders.is_empty() { "Choose folder…" } else { "Add folder…" }, nothing_to_check) {
+                self.choose_folders(&ctx, frame);
             }
-            if let Some(folder) = self.folder.clone() {
-                let scanning = self.job.as_ref().is_some_and(|j| j.kind == JobKind::Scan);
+            self.folder_list(ui);
+            if !self.folders.is_empty() {
+                let scanning = self.scanning();
                 let nothing_on = !self.settings.exact && !self.settings.names && !self.settings.photos;
                 if scanning {
                     if wide(ui, "Stop", false) {
@@ -547,8 +674,8 @@ impl App {
                     }
                 } else {
                     ui.add_enabled_ui(!nothing_on, |ui| {
-                        if wide(ui, if self.results.is_some() { "Scan again" } else { "Scan" }, true) {
-                            self.scan(&ctx, folder);
+                        if wide(ui, if self.results.is_some() { "Scan again" } else { "Scan" }, !nothing_to_check) {
+                            self.scan(&ctx);
                         }
                     });
                     if self.results.is_some() && wide(ui, "Clear results", false) {
@@ -684,6 +811,56 @@ impl App {
         }
     }
 
+    /// The folders to scan, each with "Never remove from here".
+    fn folder_list(&mut self, ui: &mut Ui) {
+        let mut take_off = None;
+        let mut protect = None;
+        for (n, folder) in self.folders.iter().enumerate() {
+            let around = |f: &&Folder| f.path != folder.path && f.protected && scan::is_inside(&folder.path, &f.path);
+            let around = self.folders.iter().find(around);
+            let frame = Frame::new().fill(theme::p().app_bg).corner_radius(8.0).inner_margin(Margin::symmetric(10, 6));
+            frame.stroke(Stroke::new(1.0, theme::p().border)).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let path = folder.path.display().to_string();
+                    let name = folder.path.file_name().map_or(path.clone(), |n| n.to_string_lossy().into_owned());
+                    let close = egui::Button::new(RichText::new("×").size(16.0).color(theme::p().text_2)).frame(false);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(close).on_hover_text("Take off the list. The folder itself stays.").clicked() {
+                            take_off = Some(n);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let name = egui::Label::new(RichText::new(name).font(theme::semibold(13.5))).truncate();
+                            ui.add(name).on_hover_text(path);
+                        });
+                    });
+                });
+                let hint = "Files in here are compared with the others, but can't be ticked or removed.\nThe app \
+                            remembers this folder until you take it off the list.";
+                match around {
+                    Some(outer) => {
+                        let text = RichText::new("Never removed from").size(12.5).color(theme::p().text_2);
+                        let hint = format!("It's inside {}, which is marked.", outer.path.display());
+                        ui.label(text).on_hover_text(hint);
+                    }
+                    None => {
+                        let mut on = folder.protected;
+                        if widgets::checkbox(ui, &mut on, "Never remove from here").on_hover_text(hint).changed() {
+                            protect = Some((n, on));
+                        }
+                    }
+                }
+            });
+        }
+        if let Some((n, on)) = protect {
+            self.protect(n, on);
+        }
+        if let Some(n) = take_off {
+            self.drop_folder(n);
+        }
+    }
+
     /// Shown before the first scan, and while a scan runs.
     fn center(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -716,12 +893,21 @@ impl App {
                         ui.label(weak(&text));
                     }
                     None => {
-                        let title = if hovering { "Release to check this folder" } else { "Drop a folder here" };
+                        let title = match (hovering, self.folders.iter().any(|f| !f.protected)) {
+                            (true, _) => "Release to add this folder",
+                            (false, false) => "Drop a folder here",
+                            (false, true) => "Drop more folders here, or click Scan",
+                        };
                         ui.label(RichText::new(title).font(theme::semibold(18.0)));
                         ui.label(weak("Nothing is changed or removed by a scan."));
                         ui.add_space(8.0);
-                        if widgets::primary_button(ui, "Choose folder…").clicked() {
-                            self.choose_folder(&ctx, frame);
+                        if widgets::primary_button(
+                            ui,
+                            if self.folders.is_empty() { "Choose folder…" } else { "Add folder…" },
+                        )
+                        .clicked()
+                        {
+                            self.choose_folders(&ctx, frame);
                         }
                         if let Some(message) = &self.message {
                             ui.add_space(8.0);
@@ -818,7 +1004,7 @@ impl App {
                         &mut self.settings.remove_empty_folders,
                         "Also move folders that are left empty",
                     )
-                    .on_hover_text("The folder you scanned always stays, and so do folders that were already empty.");
+                    .on_hover_text("The folders you scanned always stay, and so do folders that were already empty.");
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
                         if widgets::danger_button(ui, "Move to Recycle Bin").clicked() {
@@ -878,18 +1064,18 @@ fn percent_slider(ui: &mut Ui, percent: &mut u32) -> egui::Response {
 
 /// The whole scan: list the files, then run the chosen methods.
 fn run_scan(
-    root: PathBuf,
+    folders: Vec<PathBuf>,
     settings: &Settings,
     memory: &photos::Memory,
     cancel: &AtomicBool,
     progress: &(dyn Fn(Progress) + Sync),
 ) -> Outcome {
     let started = Instant::now();
-    let listing = match scan::list_files(&root, settings.scan_options(), cancel, &mut |p| progress(p)) {
+    let listing = match scan::list_folders(&folders, settings.scan_options(), cancel, &mut |p| progress(p)) {
         Ok(listing) => listing,
         Err(e) => return Outcome::Failed(e),
     };
-    let mut results = Results::new(root, listing.files, listing.problems);
+    let mut results = Results::new(folders, listing.files, listing.problems);
     if settings.exact {
         let found = content::find(&results.files, cancel, progress);
         results.set_exact(found);
@@ -930,13 +1116,13 @@ impl eframe::App for App {
             theme::apply_style(&ctx, dark);
             self.applied_dark = Some(dark);
         }
-        let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
-        if let Some(path) = dropped {
-            if path.is_dir() {
-                self.scan(&ctx, path);
-            } else {
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if !dropped.is_empty() {
+            let folders: Vec<PathBuf> = dropped.into_iter().filter(|p| p.is_dir()).collect();
+            if folders.is_empty() {
                 self.message = Some("That's a file. Drop a folder to check what's in it.".into());
             }
+            self.add_folders(&ctx, folders);
         }
 
         egui::Panel::left("sidebar")

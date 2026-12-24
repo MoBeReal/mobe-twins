@@ -1,4 +1,5 @@
-//! MoBe Twins: finds duplicate files in a folder, by exact content, similar names and similar photos.
+//! MoBe Twins: finds duplicate files in one or more folders, by exact content, similar names and
+//! similar photos.
 
 pub mod app;
 pub mod content;

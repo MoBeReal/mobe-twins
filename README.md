@@ -1,7 +1,7 @@
 # MoBe Twins
 
-A small Windows app, written in Rust, that finds duplicate files in a folder.
-Drop a folder on the window, or choose one, and it looks for duplicates in three ways:
+A small Windows app, written in Rust, that finds duplicate files in one or more folders.
+Drop folders on the window, or choose them, and it looks for duplicates in three ways:
 
 | Method | What it finds |
 |---|---|
@@ -12,6 +12,28 @@ Drop a folder on the window, or choose one, and it looks for duplicates in three
 A scan only reads. Files are moved to the Recycle Bin only when you tick them,
 click **Move to Recycle Bin…** and confirm.
 
+## Several folders
+
+The folders to check are listed at the top left. The first ones are scanned right away. Add
+more with **Add folder…** or by dropping them on the window, then click **Scan**. Files are
+compared across all of them. When folders overlap, each file still counts only once.
+
+Tick **Never remove from here** for a folder such as your main archive. Its files are compared
+with the others and shown with a lock, but they can't be ticked or moved to the Recycle Bin,
+and neither can those in its subfolders. For example, to clear out of Downloads what the
+archive already has:
+
+1. Add both folders, and tick **Never remove from here** for the archive.
+2. Scan, and choose **Tick the extra copies**. When a protected folder has a copy, all the
+   other copies are ticked, whichever file you chose to keep.
+
+Groups with files in protected folders only are hidden, because nothing can be done with
+them. Untick **Hide … groups that can't be changed** above the list to see them.
+
+Protected folders stay on the list, also after **Clear results** and after a restart, until you
+take them off with **×**. If one isn't there, such as a disk that isn't plugged in, the scan
+stops and says so.
+
 ## Build and run (Windows)
 
 ```
@@ -19,7 +41,8 @@ cargo run --release
 ```
 
 The program is written to `target\release\mobe-twins.exe`.
-`mobe-twins.exe "C:\Some\Folder"` opens the window and scans that folder right away.
+`mobe-twins.exe "C:\Some\Folder"` opens the window and scans that folder right away,
+together with the protected folders on the list.
 
 Close the app before you build it again (tray icon → **Exit**), or Windows won't let the
 program be replaced.
@@ -50,7 +73,8 @@ settings are kept.
 ## In Windows Explorer
 
 Tick **Explorer right-click menu** at the bottom left. Then right-click a folder, or the
-empty space inside one, and choose **Find duplicates with MoBe Twins** to scan it. On
+empty space inside one, and choose **Find duplicates with MoBe Twins** to scan it,
+together with the protected folders on the list. It takes the place of the other folders. On
 Windows 11 it's under **Show more options**. If the app is already running, its window
 comes back and the new scan replaces the results it was showing.
 
@@ -156,9 +180,11 @@ names or pictures in it, and it can be deleted at any time.
 Safeguards when removing files:
 
 * At least one file must stay in every group.
+* Files in a **Never remove from here** folder can't be ticked, and are checked once more just
+  before anything is moved.
 * A file that changed since the scan is left alone, and so is one whose other copy is gone.
 * A folder counts as empty only if nothing is left in it, hidden files included
-  (`Thumbs.db` aside). The scanned folder always stays. So do folders that were already
+  (`Thumbs.db` aside). The scanned folders always stay. So do folders that were already
   empty and folders with a `desktop.ini`, which Windows uses for special folders such as
   Pictures.
 * Where there is no Recycle Bin (network drives, most USB sticks) files stay where they
@@ -182,7 +208,7 @@ Safeguards when removing files:
   The window uses `icon256.png`, the tray uses `icon32.png`.
 
 `cargo test` runs the tests. `.github/workflows/build.yml` builds and tests the app on
-Windows for every push, and publishes a release when a tag such as `v0.9.1` is pushed.
+Windows for every push, and publishes a release when a tag such as `v0.10.0` is pushed.
 
 ## License
 

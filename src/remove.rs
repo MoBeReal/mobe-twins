@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::scan::FileEntry;
+use crate::scan::{FileEntry, is_inside};
 
 #[derive(Default, Debug)]
 pub struct Removal {
@@ -25,10 +25,12 @@ pub fn fully_ticked<'a>(groups: impl Iterator<Item = &'a [usize]>, ticked: &Hash
 
 /// Removes the ticked files with `recycle`. A file is left alone if it changed since the
 /// scan, or if one of its groups (`groups`) no longer has an unchanged file to keep.
+/// `protected` files are never removed, whatever is ticked.
 pub fn remove(
     files: &[FileEntry],
     groups: &[Vec<usize>],
     ticked: &HashSet<usize>,
+    protected: impl Fn(usize) -> bool,
     recycle: impl Fn(&Path) -> Result<(), String>,
     mut progress: impl FnMut(usize),
 ) -> Removal {
@@ -44,12 +46,12 @@ pub fn remove(
     for (n, i) in order.into_iter().enumerate() {
         progress(n);
         let path = &files[i].path;
-        let kept = groups_of
-            .get(&i)
-            .into_iter()
-            .flatten()
-            .all(|g| g.iter().any(|k| !ticked.contains(k) && unchanged(&files[*k])));
-        let result = if !unchanged(&files[i]) {
+        let kept = groups_of.get(&i).into_iter().flatten().all(|g| {
+            g.iter().any(|k| !ticked.contains(k) && unchanged(&files[*k]) && !same_file(&files[*k].path, path))
+        });
+        let result = if protected(i) {
+            Err("in a folder marked \"Never remove from here\", so it was left alone".to_string())
+        } else if !unchanged(&files[i]) {
             Err("changed or moved since the scan, so it was left alone".to_string())
         } else if !kept {
             Err("the copy to keep is no longer there, so this one was left alone".to_string())
@@ -64,19 +66,20 @@ pub fn remove(
     out
 }
 
-/// Removes the folders inside `root` that are empty now that the files in `out` are gone,
-/// and the folders around them if that leaves those empty too. `root` itself always stays,
-/// and so do folders that were already empty before.
+/// Removes the folders inside `roots` that are empty now that the files in `out` are gone,
+/// and the folders around them if that leaves those empty too. The `roots` themselves always
+/// stay, and so do folders that were already empty before.
 pub fn remove_empty_folders(
-    root: &Path,
+    roots: &[PathBuf],
     files: &[FileEntry],
     out: &mut Removal,
     recycle: impl Fn(&Path) -> Result<(), String>,
 ) {
     let mut candidates: HashSet<PathBuf> = HashSet::new();
     for &i in &out.removed {
-        let around = files[i].path.ancestors().skip(1);
-        candidates.extend(around.take_while(|p| *p != root && p.starts_with(root)).map(Path::to_path_buf));
+        // Up to the first chosen folder, which may itself be inside another one.
+        let inside = |p: &Path| roots.iter().any(|r| is_inside(p, r)) && !roots.iter().any(|r| is_inside(r, p));
+        candidates.extend(files[i].path.ancestors().skip(1).take_while(|p| inside(p)).map(Path::to_path_buf));
     }
     // Inner folders first, so that a folder holding only empty ones counts as empty.
     let mut candidates: Vec<PathBuf> = candidates.into_iter().collect();
@@ -113,6 +116,11 @@ fn is_empty(folder: &Path, known_empty: &HashSet<PathBuf>) -> bool {
         }
     }
     true
+}
+
+/// Two ways to one file, such as a network path and a drive letter. Removing one removes both.
+fn same_file(a: &Path, b: &Path) -> bool {
+    same_file::is_same_file(a, b).unwrap_or(false)
 }
 
 fn unchanged(file: &FileEntry) -> bool {
@@ -153,7 +161,7 @@ mod tests {
     #[test]
     fn removes_the_ticked_files() {
         let (_dir, files) = setup();
-        let result = remove(&files, &[vec![0, 1, 2]], &HashSet::from([0, 2]), delete, |_| {});
+        let result = remove(&files, &[vec![0, 1, 2]], &HashSet::from([0, 2]), |_| false, delete, |_| {});
         assert_eq!(result.removed, [0, 2]);
         assert!(!files[0].path.exists() && files[1].path.exists() && !files[2].path.exists());
     }
@@ -163,12 +171,48 @@ mod tests {
         let (_dir, files) = setup();
         fs::remove_file(&files[1].path).unwrap();
         fs::write(&files[2].path, "something else").unwrap();
-        let result = remove(&files, &[vec![0, 1, 2]], &HashSet::from([0]), delete, |_| {});
+        let result = remove(&files, &[vec![0, 1, 2]], &HashSet::from([0]), |_| false, delete, |_| {});
         assert!(result.removed.is_empty() && files[0].path.exists());
         assert_eq!(result.problems.len(), 1);
         // The same for a changed file that is itself ticked.
-        let result = remove(&files, &[vec![0, 2]], &HashSet::from([2]), delete, |_| {});
+        let result = remove(&files, &[vec![0, 2]], &HashSet::from([2]), |_| false, delete, |_| {});
         assert!(result.removed.is_empty() && files[2].path.exists());
+    }
+
+    #[test]
+    fn protected_files_stay_even_when_ticked() {
+        let (_dir, files) = setup();
+        let result = remove(&files, &[vec![0, 1, 2]], &HashSet::from([0, 1]), |i| i == 0, delete, |_| {});
+        assert_eq!(result.removed, [1]);
+        assert!(files[0].path.exists());
+        assert!(result.problems[0].contains("Never remove"));
+    }
+
+    #[test]
+    fn a_second_name_of_the_same_file_does_not_count_as_a_copy() {
+        let (dir, mut files) = setup();
+        let second = dir.path().join("second");
+        fs::hard_link(&files[0].path, &second).unwrap();
+        files.push(FileEntry { path: second, ..files[0].clone() });
+        let result = remove(&files, &[vec![0, 3]], &HashSet::from([0]), |_| false, delete, |_| {});
+        assert!(result.removed.is_empty() && files[0].path.exists());
+        let result = remove(&files, &[vec![0, 1, 3]], &HashSet::from([0]), |_| false, delete, |_| {});
+        assert_eq!(result.removed, [0], "there is a real copy");
+    }
+
+    #[test]
+    fn a_chosen_folder_inside_another_stays_when_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = dir.path().join("outer/inner");
+        fs::create_dir_all(inner.join("sub")).unwrap();
+        fs::write(inner.join("sub/a"), "hello").unwrap();
+        let options = ScanOptions { subfolders: true, skip_hidden: false };
+        let files = list_files(dir.path(), options, &AtomicBool::new(false), &mut |_| {}).unwrap().files;
+        let mut result = remove(&files, &[], &HashSet::from([0]), |_| false, delete, |_| {});
+        let roots = [dir.path().to_path_buf(), inner.clone()];
+        remove_empty_folders(&roots, &files, &mut result, |p| fs::remove_dir_all(p).map_err(|e| e.to_string()));
+        assert!(inner.exists() && !inner.join("sub").exists());
+        assert_eq!(result.folders, 1);
     }
 
     /// Removes `ticked` and then the empty folders. Returns what is left, and the result.
@@ -184,9 +228,9 @@ mod tests {
         let options = ScanOptions { subfolders: true, skip_hidden: true };
         let files = list_files(dir.path(), options, &AtomicBool::new(false), &mut |_| {}).unwrap().files;
         let ticked = (0..files.len()).filter(|&i| ticked.iter().any(|t| files[i].path == dir.path().join(t))).collect();
-        let mut result = remove(&files, &[], &ticked, delete, |_| {});
+        let mut result = remove(&files, &[], &ticked, |_| false, delete, |_| {});
         let recycled = std::cell::RefCell::new(Vec::new());
-        remove_empty_folders(dir.path(), &files, &mut result, |p| {
+        remove_empty_folders(&[dir.path().to_path_buf()], &files, &mut result, |p| {
             recycled.borrow_mut().push(p.strip_prefix(dir.path()).unwrap().to_path_buf());
             fs::remove_dir_all(p).map_err(|e| e.to_string())
         });
@@ -241,8 +285,8 @@ mod tests {
         files[0].path = sub.join("a");
         fs::write(&files[0].path, "hello").unwrap();
         files[0].modified = fs::metadata(&files[0].path).unwrap().modified().ok();
-        let mut result = remove(&files, &[], &HashSet::from([0]), |_| Err("in use".into()), |_| {});
-        remove_empty_folders(dir.path(), &files, &mut result, |_| panic!("nothing to remove"));
+        let mut result = remove(&files, &[], &HashSet::from([0]), |_| false, |_| Err("in use".into()), |_| {});
+        remove_empty_folders(&[dir.path().to_path_buf()], &files, &mut result, |_| panic!("nothing to remove"));
         assert!(files[0].path.exists());
     }
 

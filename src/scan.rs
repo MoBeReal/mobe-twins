@@ -1,5 +1,6 @@
-//! Lists the files in a folder.
+//! Lists the files in the chosen folders.
 
+use std::collections::HashSet;
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +34,64 @@ pub struct Listing {
 /// Files that Windows and macOS create by themselves in many folders.
 const SYSTEM_FILES: [&str; 3] = ["thumbs.db", "desktop.ini", ".ds_store"];
 const SYSTEM_FOLDERS: [&str; 2] = ["$recycle.bin", "system volume information"];
+
+/// Lists the files in all of `folders`. When one is inside another, or two are different ways
+/// to the same place (a mapped drive, other capitals), each file is still listed only once:
+/// listed twice, it would look like a copy of itself.
+pub fn list_folders(
+    folders: &[PathBuf],
+    options: ScanOptions,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<Listing, String> {
+    let real: Vec<PathBuf> = folders.iter().map(|f| real_path(f)).collect();
+    let mut out = Listing::default();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for (n, folder) in folders.iter().enumerate() {
+        let before = out.files.len() as u64;
+        let mut found =
+            list_files(folder, options, cancel, &mut |p| progress(Progress { done: before + p.done, ..p }))?;
+        let overlaps =
+            (0..real.len()).any(|m| m != n && (is_inside(&real[m], &real[n]) || is_inside(&real[n], &real[m])));
+        if overlaps {
+            // Links aren't followed, so below the folder itself the path is the real one.
+            found.files.retain(|f| {
+                let below = f.path.strip_prefix(folder).unwrap_or(&f.path);
+                seen.insert(comparable(&real[n].join(below)))
+            });
+            found.problems.retain(|p| !out.problems.contains(p));
+        }
+        out.files.append(&mut found.files);
+        out.problems.append(&mut found.problems);
+    }
+    out.files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+/// Where a file or folder really is, with mapped drives, links and short names worked out.
+/// If that can't be found out, the full path.
+pub fn real_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).or_else(|_| std::path::absolute(path)).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether `path` is `folder` or somewhere inside it. Both are real or both are full paths.
+pub fn is_inside(path: &Path, folder: &Path) -> bool {
+    comparable(path).starts_with(comparable(folder))
+}
+
+/// Windows doesn't tell capitals apart in paths, but `Path` does. Real paths also start with
+/// `\\?\` there, which other paths don't.
+fn comparable(path: &Path) -> PathBuf {
+    if !cfg!(windows) {
+        return path.to_path_buf();
+    }
+    let text = path.to_string_lossy().to_lowercase();
+    match (text.strip_prefix(r"\\?\unc\"), text.strip_prefix(r"\\?\")) {
+        (Some(share), _) => format!(r"\\{share}").into(),
+        (None, Some(rest)) => rest.into(),
+        (None, None) => text.into(),
+    }
+}
 
 /// Lists the files in `root`. Links and junctions are not followed, so a file is
 /// never found twice and the scan never leaves the chosen folder.
@@ -161,6 +220,47 @@ mod tests {
         std::os::unix::fs::symlink(dir.path(), dir.path().join("loop")).unwrap();
         std::os::unix::fs::symlink(dir.path().join("real/a.txt"), dir.path().join("link.txt")).unwrap();
         assert_eq!(names(dir.path(), ScanOptions { subfolders: true, skip_hidden: false }), ["a.txt"]);
+    }
+
+    #[test]
+    fn several_folders_list_each_file_once() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("a/inner")).unwrap();
+        fs::create_dir_all(dir.path().join("b")).unwrap();
+        for name in ["a/1.txt", "a/inner/2.txt", "b/3.txt", "outside.txt"] {
+            fs::write(dir.path().join(name), "x").unwrap();
+        }
+        let options = ScanOptions { subfolders: true, skip_hidden: true };
+        let list = |folders: &[&str], options| {
+            let folders: Vec<PathBuf> = folders.iter().map(|f| dir.path().join(f)).collect();
+            let listing = list_folders(&folders, options, &AtomicBool::new(false), &mut |_| {}).unwrap();
+            listing.files.into_iter().map(|f| f.name).collect::<Vec<_>>()
+        };
+        assert_eq!(list(&["b", "a"], options), ["1.txt", "2.txt", "3.txt"]);
+        assert_eq!(list(&["a", "a/inner", "a"], options), ["1.txt", "2.txt"]);
+        assert_eq!(list(&["a/inner", "a"], options), ["1.txt", "2.txt"]);
+        // Without subfolders, the inner folder is listed because it was chosen itself.
+        assert_eq!(list(&["a", "a/inner"], ScanOptions { subfolders: false, ..options }), ["1.txt", "2.txt"]);
+        #[cfg(windows)]
+        assert_eq!(list(&["a", "A"], options), ["1.txt", "2.txt"]);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("a"), dir.path().join("other way")).unwrap();
+            assert_eq!(list(&["a", "other way"], options), ["1.txt", "2.txt"]);
+        }
+    }
+
+    #[test]
+    fn inside_goes_by_whole_folder_names() {
+        let inside = |a: &str, b: &str| is_inside(Path::new(a), Path::new(b));
+        assert!(inside("/x/Photos", "/x/Photos") && inside("/x/Photos/2020/a.jpg", "/x/Photos"));
+        assert!(!inside("/x/Photos 2/a.jpg", "/x/Photos") && !inside("/x", "/x/Photos"));
+        assert_eq!(inside("/x/photos/a.jpg", "/x/Photos"), cfg!(windows));
+        #[cfg(windows)]
+        {
+            assert!(inside(r"\\?\D:\Photos\a.jpg", r"D:\photos") && inside(r"d:\a.jpg", r"\\?\D:\"));
+            assert!(inside(r"\\?\UNC\nas\share\a.jpg", r"\\NAS\share"));
+        }
     }
 
     #[test]
