@@ -1,0 +1,78 @@
+[package]
+name = "mobe-twins"
+version = "0.9.1"
+edition = "2024"
+rust-version = "1.95"
+description = "Finds duplicate files in a folder, by exact content, similar names and similar photos."
+repository = "https://github.com/MoBeReal/mobe-twins"
+license = "MIT"
+
+[dependencies]
+blake3 = "1.8"
+# Excel and OpenDocument spreadsheets, for the previews.
+calamine = { version = "0.40", features = ["chrono"] }
+chrono = "0.4.46"
+# Drawn with OpenGL ("glow"), which is much smaller than the default GPU engine.
+eframe = { version = "0.38.1", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "system_fonts",
+    "accesskit",
+    "clipboard",
+    "persistence",
+] }
+# Draws PDF pages, for the previews.
+hayro = "0.10"
+image = { version = "0.25.10", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "bmp",
+    "webp",
+    "tiff",
+    "ico",
+] }
+interprocess = "2.4.11"
+# Word, PowerPoint and OpenDocument files are zipped XML. The versions calamine uses too.
+quick-xml = "0.42"
+rapidfuzz = "0.5"
+rayon = "1"
+rfd = "0.18.0"
+same-file = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+trash = "5.4"
+unicode-normalization = "0.1"
+zip = { version = "9.1", default-features = false, features = ["deflate"] }
+
+# Linux needs a display system to open a window (not used on Windows).
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["x11", "wayland"] }
+
+# The system tray icon is Windows-only (closing the window hides it there).
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.28"
+# Thumbnails from Explorer and frames of videos for the Compare view.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+] }
+# The entry in Explorer's right-click menu.
+winreg = "0.56"
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+winresource = "0.1.34"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
