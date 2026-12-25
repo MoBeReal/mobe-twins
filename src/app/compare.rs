@@ -327,8 +327,13 @@ impl App {
         self.comparing = true;
     }
 
-    fn toggle_tick(&mut self, i: usize) {
+    /// Every tick set by hand goes through here. Protected files don't take one.
+    pub(super) fn toggle_tick(&mut self, i: usize) {
         if self.removing() {
+            return;
+        }
+        if self.results.as_ref().is_some_and(|r| r.is_protected(i)) {
+            self.message = Some("This file is in a folder marked \"Never remove from here\".".into());
             return;
         }
         if !self.ticked.remove(&i) {
@@ -599,14 +604,25 @@ impl App {
             widgets::paint_pill(ui, pill, &text, bg, fg, false);
             x += w + 6.0;
         }
-        let tick = ui.interact(tick_rect, id.with("tick"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-        if tick.on_hover_text("Space").clicked() {
-            actions.push((Action::Tick, i));
-        }
         let boxed = Rect::from_center_size(Pos2::new(tick_rect.left() + 9.0, y), Vec2::splat(16.0));
-        paint_tick(ui, boxed, ticked, tick_rect.contains(ui.ctx().pointer_hover_pos().unwrap_or_default()));
+        let tick = ui.interact(tick_rect, id.with("tick"), Sense::click());
+        let protected = r.is_protected(i);
+        if protected {
+            tick.on_hover_text("In a folder marked \"Never remove from here\"");
+            paint_lock(ui, boxed.center());
+        } else {
+            let tick = tick.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Space");
+            if tick.clicked() {
+                actions.push((Action::Tick, i));
+            }
+            paint_tick(ui, boxed, ticked, tick_rect.contains(ui.ctx().pointer_hover_pos().unwrap_or_default()));
+        }
         let p = ui.painter();
-        let label = if ticked { "To remove" } else { "Remove" };
+        let label = match (protected, ticked) {
+            (true, _) => "Protected",
+            (false, true) => "To remove",
+            (false, false) => "Remove",
+        };
         let color = if ticked { c.danger } else { c.text_2 };
         p.text(Pos2::new(boxed.right() + 7.0, y), Align2::LEFT_CENTER, label, FontId::proportional(13.0), color);
 
@@ -959,6 +975,17 @@ pub(super) fn paint_tick(ui: &Ui, rect: Rect, ticked: bool, hovered: bool) {
         let color = if hovered { c.text_2 } else { c.text_3 };
         p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.2, color), egui::StrokeKind::Inside);
     }
+}
+
+/// A small lock, in place of the tick box of files that are never removed.
+pub(super) fn paint_lock(ui: &Ui, center: Pos2) {
+    let color = theme::p().text_2;
+    let p = ui.painter();
+    let body = Rect::from_center_size(center + Vec2::new(0.0, 2.5), Vec2::new(11.0, 8.0));
+    p.rect_filled(body, CornerRadius::same(2), color);
+    let shackle = [(-3.0, -1.5), (-3.0, -4.5), (-1.6, -6.3), (1.6, -6.3), (3.0, -4.5), (3.0, -1.5)];
+    let shackle = shackle.map(|(x, y)| center + Vec2::new(x, y)).to_vec();
+    p.add(egui::Shape::line(shackle, Stroke::new(1.5, color)));
 }
 
 #[cfg(test)]

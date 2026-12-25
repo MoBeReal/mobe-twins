@@ -62,7 +62,14 @@ impl Row {
 }
 
 pub struct Results {
-    pub root: PathBuf,
+    /// The scanned folders, as they were chosen.
+    pub roots: Vec<PathBuf>,
+    /// The same, with links and mapped drives worked out.
+    pub real_roots: Vec<PathBuf>,
+    /// Real paths of the folders to never remove from.
+    pub protected: Vec<PathBuf>,
+    /// The files in those folders.
+    pub protected_files: HashSet<usize>,
     pub files: Arc<Vec<FileEntry>>,
     pub exact: Vec<ExactGroup>,
     /// The exact group each file is in, if any.
@@ -88,9 +95,12 @@ pub struct Results {
 }
 
 impl Results {
-    pub fn new(root: PathBuf, files: Vec<FileEntry>, problems: Vec<String>) -> Self {
+    pub fn new(roots: Vec<PathBuf>, files: Vec<FileEntry>, problems: Vec<String>) -> Self {
         Self {
-            root,
+            real_roots: roots.iter().map(|r| scan::real_path(r)).collect(),
+            roots,
+            protected: Vec::new(),
+            protected_files: HashSet::new(),
             total_size: files.iter().map(|f| f.size).sum(),
             files: Arc::new(files),
             exact: Vec::new(),
@@ -147,6 +157,56 @@ impl Results {
         }
     }
 
+    /// Turns "Never remove from here" on or off for a folder.
+    pub fn protect(&mut self, folder: &Path, on: bool) {
+        let real = scan::real_path(folder);
+        self.protected.retain(|p| *p != real);
+        if on {
+            self.protected.push(real);
+        }
+        let inside = |i: &usize| self.protected.iter().any(|p| scan::is_inside(&self.real_path(*i), p));
+        self.protected_files = (0..self.files.len()).filter(inside).collect();
+    }
+
+    /// Whether this folder itself is marked.
+    pub fn protects(&self, folder: &Path) -> bool {
+        self.protected.contains(&scan::real_path(folder))
+    }
+
+    pub fn is_protected(&self, i: usize) -> bool {
+        self.protected_files.contains(&i)
+    }
+
+    fn all_protected(&self, files: &[usize]) -> bool {
+        files.iter().all(|&i| self.is_protected(i))
+    }
+
+    /// Where the file really is, without asking the disk: links inside a scanned folder
+    /// aren't followed, so only the folder's own path can differ.
+    fn real_path(&self, i: usize) -> PathBuf {
+        let path = &self.files[i].path;
+        match self.root_of(path) {
+            Some(n) => self.real_roots[n].join(path.strip_prefix(&self.roots[n]).unwrap_or(path)),
+            None => path.clone(),
+        }
+    }
+
+    /// The scanned folder this is in; the innermost if there are several.
+    fn root_of(&self, path: &Path) -> Option<usize> {
+        let around = (0..self.roots.len()).filter(|&n| path.starts_with(&self.roots[n]));
+        around.max_by_key(|&n| self.roots[n].components().count())
+    }
+
+    /// The scanned folder's name, or its whole path if two have the same name.
+    fn root_name(&self, n: usize) -> String {
+        let name = self.roots[n].file_name();
+        let shared = self.roots.iter().filter(|r| r.file_name() == name).count() > 1;
+        match name {
+            Some(name) if !shared => name.to_string_lossy().into_owned(),
+            _ => self.roots[n].display().to_string(),
+        }
+    }
+
     /// Everything that was left out, or not moved.
     pub fn all_notes(&self) -> impl Iterator<Item = &String> {
         self.notes.iter().chain(&self.photo_notes).chain(&self.problems)
@@ -197,6 +257,22 @@ impl Results {
         first.is_some() && g.files.iter().all(|i| self.exact_of.get(i) == first)
     }
 
+    /// The groups of a tab that the list shows, before the filter.
+    pub(super) fn visible(&self, tab: Tab, hide_exact: bool, hide_protected: bool) -> Vec<usize> {
+        let hidden = |g: usize| {
+            (hide_exact && tab != Tab::Exact && self.all_identical(&self.similar(tab)[g]))
+                || (hide_protected && self.all_protected(self.group(tab, g)))
+        };
+        (0..self.groups(tab)).filter(|&g| !hidden(g)).collect()
+    }
+
+    /// What removing all extra copies would free. Protected files stay, and one other if there
+    /// are none.
+    fn extra_copies(&self, g: &ExactGroup) -> u64 {
+        let removable = g.files.iter().filter(|&&i| !self.is_protected(i)).count();
+        g.size * removable.min(g.files.len() - 1) as u64
+    }
+
     pub fn shown(&self, tab: Tab, hide_exact: bool) -> Vec<SimilarGroup> {
         self.similar(tab).iter().filter(|g| !(hide_exact && self.all_identical(g))).cloned().collect()
     }
@@ -228,13 +304,16 @@ impl Results {
         }
     }
 
-    /// The file's folder, from the scanned folder on.
+    /// The file's folder, from the scanned folder on. With several, starting with its name.
     pub(super) fn folder(&self, i: usize) -> String {
         let parent = self.files[i].path.parent().unwrap_or(Path::new(""));
-        match parent.strip_prefix(&self.root) {
-            Ok(p) if p.as_os_str().is_empty() => "(this folder)".into(),
-            Ok(p) => p.display().to_string(),
-            Err(_) => parent.display().to_string(),
+        let Some(root) = self.root_of(parent) else { return parent.display().to_string() };
+        let below = parent.strip_prefix(&self.roots[root]).unwrap_or(parent);
+        match (self.roots.len(), below.as_os_str().is_empty()) {
+            (1, true) => "(this folder)".into(),
+            (1, false) => below.display().to_string(),
+            (_, true) => self.root_name(root),
+            (_, false) => Path::new(&self.root_name(root)).join(below).display().to_string(),
         }
     }
 }
@@ -272,17 +351,17 @@ impl App {
     /// Groups that pass the filter, in the chosen order.
     fn build_rows(&self) -> Vec<Row> {
         let Some(r) = &self.results else { return Vec::new() };
-        let mut groups: Vec<usize> = match self.tab {
-            Tab::Exact => (0..r.exact.len()).collect(),
-            Tab::Names | Tab::Photos => (0..r.groups(self.tab))
-                .filter(|&g| !(self.settings.hide_exact_in_names && r.all_identical(&r.similar(self.tab)[g])))
-                .collect(),
-        };
+        let mut groups = r.visible(self.tab, self.settings.hide_exact_in_names, self.settings.hide_protected);
         let filter = self.filter.trim().to_lowercase();
         if !filter.is_empty() {
             let found = |&i: &usize| {
                 let path = &r.files[i].path;
-                path.strip_prefix(&r.root).unwrap_or(path).to_string_lossy().to_lowercase().contains(&filter)
+                let below = match r.root_of(path) {
+                    Some(n) if r.roots.len() == 1 => path.strip_prefix(&r.roots[n]).unwrap_or(path).to_path_buf(),
+                    Some(n) => Path::new(&r.root_name(n)).join(path.strip_prefix(&r.roots[n]).unwrap_or(path)),
+                    None => path.clone(),
+                };
+                below.to_string_lossy().to_lowercase().contains(&filter)
             };
             groups.retain(|&g| r.group(self.tab, g).iter().any(found));
         }
@@ -318,8 +397,15 @@ impl App {
     /// Folder, tabs, filter and sorting.
     fn header(&mut self, ui: &mut Ui) {
         let Some(r) = &self.results else { return };
+        let changed_folders = self.folders_changed();
         let weak = |text: String| RichText::new(text).size(12.5).color(theme::p().text_2);
-        ui.add(egui::Label::new(RichText::new(r.root.display().to_string()).font(theme::semibold(17.0))).truncate());
+        let title = match &r.roots[..] {
+            [only] => only.display().to_string(),
+            several => (0..several.len()).map(|n| r.root_name(n)).collect::<Vec<_>>().join("  +  "),
+        };
+        let paths: Vec<String> = r.roots.iter().map(|p| p.display().to_string()).collect();
+        let title = egui::Label::new(RichText::new(title).font(theme::semibold(17.0))).truncate();
+        ui.add(title).on_hover_text(paths.join("\n"));
         ui.horizontal(|ui| {
             ui.label(weak(format!(
                 "{}, {}, checked {} in {:.1} s",
@@ -328,6 +414,9 @@ impl App {
                 r.checked_at.format("%Y-%m-%d %H:%M"),
                 r.elapsed.as_secs_f32()
             )));
+            if changed_folders {
+                ui.label(weak("The folders changed. Scan again to update.".into()).color(theme::p().warning));
+            }
             let notes = r.all_notes().count();
             if notes > 0 {
                 let text = weak(format!("Left out or not moved ({})", number(notes))).color(theme::p().warning);
@@ -339,15 +428,16 @@ impl App {
         ui.add_space(6.0);
 
         let hide = self.settings.hide_exact_in_names;
-        let similar = |tab| r.similar(tab).iter().filter(|g| !(hide && r.all_identical(g))).count();
-        let freed: u64 = r.exact.iter().map(|g| g.size * (g.files.len() as u64 - 1)).sum();
+        let shown = |tab| r.visible(tab, hide, self.settings.hide_protected).len();
+        let freed: u64 = r.exact.iter().map(|g| r.extra_copies(g)).sum();
+        let only_protected = r.visible(self.tab, hide, false).len() - r.visible(self.tab, hide, true).len();
         let mut tab = self.tab;
         let mut changed = false;
         ui.horizontal(|ui| {
-            tab_button(ui, &mut tab, Tab::Exact, "Exact copies", r.exact.len());
-            tab_button(ui, &mut tab, Tab::Names, "Similar names", similar(Tab::Names));
+            tab_button(ui, &mut tab, Tab::Exact, "Exact copies", shown(Tab::Exact));
+            tab_button(ui, &mut tab, Tab::Names, "Similar names", shown(Tab::Names));
             if r.photos_with.is_some() || self.settings.photos || tab == Tab::Photos {
-                tab_button(ui, &mut tab, Tab::Photos, "Similar photos", similar(Tab::Photos));
+                tab_button(ui, &mut tab, Tab::Photos, "Similar photos", shown(Tab::Photos));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let mut sorts = vec![Sort::Largest, Sort::MostFiles, Sort::Name];
@@ -376,6 +466,11 @@ impl App {
                     ui.label(weak(format!("The extra copies take {}.", size(freed))));
                     ui.menu_button("Tick the extra copies", |ui| {
                         ui.label(weak("In each group shown, keep:".into()));
+                        if !r.protected.is_empty() {
+                            ui.label(weak(
+                                "(Copies in a \"Never remove\" folder\nstay, and all others are ticked.)".into(),
+                            ));
+                        }
                         for (label, rule) in [
                             ("The newest file", Keep::Newest),
                             ("The oldest file", Keep::Oldest),
@@ -399,6 +494,12 @@ impl App {
                     }
                 }
                 _ => {}
+            }
+            if only_protected > 0 {
+                let label = format!("Hide {} that can't be changed", count(only_protected, "group"));
+                changed |= widgets::checkbox(ui, &mut self.settings.hide_protected, &label)
+                    .on_hover_text("All their files are in folders marked \"Never remove from here\".")
+                    .changed();
             }
         });
         if tab != self.tab {
@@ -426,8 +527,10 @@ impl App {
                 Keep::Oldest => group.iter().copied().min_by_key(|&i| (r.files[i].modified, path(i))),
                 Keep::ShortestPath => group.iter().copied().min_by_key(|&i| path(i)),
             };
+            // Copies in protected folders stay anyway, so no other has to.
+            let keep = keep.filter(|_| !group.iter().any(|&i| r.is_protected(i)));
             for &i in group {
-                if Some(i) == keep {
+                if Some(i) == keep || r.is_protected(i) {
                     self.ticked.remove(&i);
                 } else {
                     self.ticked.insert(i);
@@ -441,6 +544,11 @@ impl App {
             let r = self.results.as_ref().expect("only shown with results");
             let text = match self.tab {
                 _ if !self.filter.trim().is_empty() => "Nothing matches the filter.",
+                tab if self.settings.hide_protected
+                    && !r.visible(tab, self.settings.hide_exact_in_names, false).is_empty() =>
+                {
+                    "All of these files are in folders marked \"Never remove from here\"."
+                }
                 Tab::Exact if !self.settings.exact && r.exact.is_empty() => {
                     "Tick \"Exact copies\" on the left and scan again."
                 }
@@ -520,7 +628,7 @@ impl App {
                     theme::p().accent_bg,
                     theme::p().accent_text,
                 ));
-                format!("{} each, extra copies take {}", size(largest), size(largest * (files.len() as u64 - 1)))
+                format!("{} each, extra copies take {}", size(largest), size(r.extra_copies(&r.exact[group])))
             }
             Tab::Names | Tab::Photos => {
                 let g = &r.similar(self.tab)[group];
@@ -609,7 +717,12 @@ impl App {
             p.rect_stroke(rect.shrink2(Vec2::new(0.0, 1.0)), CornerRadius::same(6), outline, egui::StrokeKind::Inside);
         }
         let tick = Rect::from_center_size(Pos2::new(rect.left() + 18.0, rect.center().y), Vec2::splat(16.0));
-        super::compare::paint_tick(ui, tick, ticked, row.hovered());
+        let protected = r.is_protected(i);
+        if protected {
+            super::compare::paint_lock(ui, tick.center());
+        } else {
+            super::compare::paint_tick(ui, tick, ticked, row.hovered());
+        }
 
         // Columns: name, folder, size, date, buttons
         let font = FontId::proportional(13.5);
@@ -685,12 +798,16 @@ impl App {
             }
         });
         let group_files = keep_only.then(|| r.group(self.tab, group).to_vec());
-        let row = row.on_hover_text_at_pointer(path.display().to_string());
+        let mut hint = path.display().to_string();
+        if protected {
+            hint += "\nIn a folder marked \"Never remove from here\"";
+        }
+        let row = row.on_hover_text_at_pointer(hint);
         // A double-click opens the file. Its two clicks leave the tick as it was.
         if row.clicked() {
             self.selected = Some(i);
-            if enabled && !self.ticked.remove(&i) {
-                self.ticked.insert(i);
+            if enabled {
+                self.toggle_tick(i);
             }
         }
         if row.double_clicked() {
@@ -701,7 +818,8 @@ impl App {
             self.comparing = true;
         }
         if let Some(files) = group_files {
-            self.ticked.extend(files);
+            let r = self.results.as_ref().expect("only shown with results");
+            self.ticked.extend(files.into_iter().filter(|&f| !r.is_protected(f)));
             self.ticked.remove(&i);
         }
     }
@@ -736,7 +854,7 @@ mod tests {
                 online_only: false,
             })
             .collect();
-        Results::new("/root".into(), files, Vec::new())
+        Results::new(vec!["/root".into()], files, Vec::new())
     }
 
     #[test]
@@ -756,6 +874,127 @@ mod tests {
         r.forget(&HashSet::from([0, 1, 4]));
         assert!(r.exact.is_empty() && r.names.is_empty() && r.exact_of.is_empty());
         assert_eq!(r.total_size, 20);
+    }
+
+    #[test]
+    fn with_several_folders_each_file_says_which_one() {
+        let mut r = results(&["Downloads/a.txt", "Archive/2020/a.txt", "x/Archive/b.txt"]);
+        r.roots = vec!["/root/Downloads".into(), "/root/Archive".into()];
+        let folder = |r: &Results, i| r.folder(i).replace('\\', "/");
+        assert_eq!([folder(&r, 0), folder(&r, 1)], ["Downloads", "Archive/2020"]);
+        r.roots.push("/root/x/Archive".into());
+        assert_eq!([folder(&r, 1), folder(&r, 2)], ["/root/Archive/2020", "/root/x/Archive"]);
+    }
+
+    /// Downloads (0, 1, 2) against a protected archive (3, 4, 5). Group C is in the archive only.
+    fn protected_app() -> (App, egui::Context) {
+        let (mut app, ctx) = app();
+        let mut r = results(&["dl/a", "dl/a (1)", "dl/b", "old/a", "old/c", "old/c (1)", "dl/b (1)"]);
+        r.roots = vec!["/root/dl".into(), "/root/old".into()];
+        r.real_roots = r.roots.iter().map(|p| scan::real_path(p)).collect();
+        let exact = |files: Vec<usize>| ExactGroup { files, size: 10, hash: blake3::hash(b"") };
+        let groups = vec![exact(vec![0, 1, 3]), exact(vec![2, 6]), exact(vec![4, 5])];
+        r.set_exact(content::ExactResult { groups, ..Default::default() });
+        app.results = Some(r);
+        app.folders = ["/root/dl", "/root/old"].map(|p| Folder { path: p.into(), protected: false }).to_vec();
+        app.rows_changed = true;
+        (app, ctx)
+    }
+
+    #[test]
+    fn protected_files_cannot_be_ticked_in_any_way() {
+        let (mut app, ctx) = protected_app();
+        app.ticked = HashSet::from([0, 3, 4]);
+        app.protect(1, true);
+        assert_eq!(app.ticked, HashSet::from([0]), "marking a folder unticks its files");
+        assert_eq!(app.settings.protected_folders, [PathBuf::from("/root/old")]);
+
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.rows.iter().filter(|r| r.file.is_none()).count(), 2, "the archive's own group is hidden");
+        for rule in [Keep::Newest, Keep::Oldest, Keep::ShortestPath] {
+            app.ticked.clear();
+            app.tick_all_but(rule);
+            assert!(app.ticked.is_superset(&HashSet::from([0, 1])), "the archive has the copy to keep");
+            assert_eq!(app.ticked.len(), 3, "one of 2 and 6 stays");
+        }
+        assert_eq!(app.results.as_ref().unwrap().extra_copies(&app.results.as_ref().unwrap().exact[0]), 20);
+
+        app.ticked.clear();
+        app.settings.hide_protected = false;
+        app.rows_changed = true;
+        frame(&mut app, &ctx, vec![]);
+        for i in [3, 4, 5] {
+            app.selected = Some(i);
+            for compare in [false, true] {
+                app.comparing = compare;
+                frame(&mut app, &ctx, vec![key(egui::Key::Space)]);
+                app.toggle_tick(i);
+            }
+            app.comparing = false;
+        }
+        // Clicks all over the list and the Compare view
+        for compare in [false, true] {
+            for y in (0..600).step_by(9) {
+                for x in (10..820).step_by(if compare { 60 } else { 400 }) {
+                    (app.selected, app.comparing) = (Some(3), compare);
+                    app.tab = Tab::Exact;
+                    click(&mut app, &ctx, Pos2::new(x as f32, y as f32));
+                }
+            }
+        }
+        assert!(app.ticked.iter().all(|i| ![3, 4, 5].contains(i)), "{:?}", app.ticked);
+
+        app.protect(1, false);
+        app.toggle_tick(3);
+        assert!(app.ticked.contains(&3), "unmarked again");
+    }
+
+    #[test]
+    fn taking_a_folder_off_the_list_keeps_its_files_protected() {
+        let (mut app, _) = protected_app();
+        app.protect(1, true);
+        app.drop_folder(1);
+        assert!(app.settings.protected_folders.is_empty() && app.folders_changed());
+        app.toggle_tick(3);
+        assert!(app.ticked.is_empty());
+        assert!(app.put_on_list("/root/old".into()));
+        assert!(app.folders[1].protected, "still marked when it's added again");
+        assert!(!app.put_on_list("/root/old".into()), "only once");
+        app.clear_results();
+        assert_eq!(app.folders.len(), 1, "protected folders stay on the list");
+    }
+
+    /// The whole way with real files: scan two folders and check what is protected.
+    #[test]
+    fn scans_downloads_against_an_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [("dl/new.txt", "one"), ("dl/other.txt", "two"), ("old/2020/kept.txt", "one")] {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let (mut app, ctx) = app();
+        app.clear_results();
+        app.add_folders(&ctx, vec![dir.path().join("dl"), dir.path().join("old")]);
+        assert!(app.scanning(), "the first folders are scanned right away");
+        app.protect(1, true); // while the scan runs
+        for _ in 0..500 {
+            app.poll(&ctx);
+            if app.results.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let r = app.results.as_ref().expect("the scan finished");
+        assert_eq!((r.exact.len(), r.files.len()), (1, 3));
+        let protected: Vec<&str> = r.protected_files.iter().map(|&i| r.files[i].name.as_str()).collect();
+        assert_eq!(protected, ["kept.txt"]);
+
+        app.add_folders(&ctx, vec![dir.path().to_path_buf()]);
+        assert!(!app.scanning() && app.folders_changed(), "waits for a click on Scan");
+        app.scan_only(&ctx, dir.path().join("dl"));
+        let folders: Vec<bool> = app.folders.iter().map(|f| f.protected).collect();
+        assert_eq!(folders, [true, false], "the archive stays, the other folder is replaced");
     }
 
     #[test]
