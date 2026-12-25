@@ -1,0 +1,13 @@
+# Changelog
+
+What's new in each version. The section of a version becomes its release notes on GitHub, which
+the app shows when it offers an update.
+
+## 0.11.0
+
+- **Updates:** the app looks for a new version once a day, and can download and install it when you tell it to.
+
+## 0.10.0
+
+- **Several folders at once:** compare files across all the folders on the list.
+- **Never remove from here:** mark a folder, such as your main archive, so that its files are compared but can't be ticked or removed.

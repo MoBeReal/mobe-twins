@@ -1,6 +1,6 @@
 [package]
 name = "mobe-twins"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Finds duplicate files in one or more folders, by exact content, similar names and similar photos."
@@ -41,8 +41,12 @@ rfd = "0.18.0"
 same-file = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Checks that a downloaded update is the file GitHub has.
+sha2 = "0.11.3"
 trash = "5.4"
 unicode-normalization = "0.1"
+# Asks GitHub for updates, with Windows' own encryption and certificates.
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default", "gzip"] }
 zip = { version = "9.1", default-features = false, features = ["deflate"] }
 
 # Linux needs a display system to open a window (not used on Windows).
