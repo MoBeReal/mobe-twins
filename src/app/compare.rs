@@ -343,7 +343,7 @@ impl App {
 
     /// The shortcuts. Typing in the filter box is left alone.
     pub(super) fn handle_keys(&mut self, ctx: &egui::Context) {
-        if self.filter_focused || self.confirm_remove || self.rows.is_empty() {
+        if self.filter_focused || self.confirm_remove || self.updates.is_open() || self.rows.is_empty() {
             return;
         }
         let pressed = |key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));

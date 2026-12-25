@@ -61,6 +61,24 @@ fn start_as(name: &str, folder: Option<&Path>) -> Start {
     Start::First(None)
 }
 
+/// After an update: waits for the old version to close and takes its place. (Handing over to
+/// it, as `start` does, would close the new version instead.)
+pub fn take_over() -> Start {
+    take_over_as(&socket_name())
+}
+
+fn take_over_as(name: &str) -> Start {
+    if let Ok(name) = name.to_ns_name::<GenericNamespaced>() {
+        for _ in 0..300 {
+            match ListenerOptions::new().name(name.clone()).create_sync() {
+                Ok(listener) => return Start::First(Some(listener)),
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
+    Start::First(None)
+}
+
 fn send(name: &interprocess::local_socket::Name<'_>, request: &Request) -> std::io::Result<()> {
     let mut conn = BufReader::new(Stream::connect(name.borrow())?);
     let mut line = serde_json::to_string(request)?;
@@ -92,6 +110,20 @@ pub fn serve(listener: Listener, on_request: impl Fn(Request) + Send + 'static) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_version_waits_until_the_old_one_has_closed() {
+        let name = format!("MoBeTwins-test-update-{}.sock", std::process::id());
+        let Start::First(Some(old)) = start_as(&name, None) else { panic!("should be the first") };
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(old);
+        });
+        let started = std::time::Instant::now();
+        assert!(matches!(take_over_as(&name), Start::First(Some(_))));
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        closing.join().unwrap();
+    }
 
     #[test]
     fn a_second_launch_hands_its_folder_to_the_first() {

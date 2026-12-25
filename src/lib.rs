@@ -17,6 +17,7 @@ pub mod system;
 pub mod theme;
 #[cfg(windows)]
 pub mod tray;
+pub mod update;
 pub mod video;
 pub mod widgets;
 

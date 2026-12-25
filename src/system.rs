@@ -25,6 +25,17 @@ pub fn open_recycle_bin() {
     }
 }
 
+/// Opens a page of the project on GitHub in the browser. Other addresses are ignored.
+pub fn open_web_page(url: &str) {
+    if cfg!(test) || !crate::update::is_github_url(url) {
+        return;
+    }
+    #[cfg(windows)]
+    let _ = Command::new("explorer").arg(url).spawn();
+    #[cfg(not(windows))]
+    open(Path::new(url));
+}
+
 /// Opens the file's folder with the file selected.
 pub fn show_in_folder(path: &Path) {
     if cfg!(test) {

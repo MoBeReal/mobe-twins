@@ -70,6 +70,18 @@ settings are kept.
 | C | Compare the selected file's group | |
 | Esc | | Back to the list |
 
+## Updates
+
+Once a day, the app asks GitHub whether there is a newer version. If there is, a button at the
+top left says so. It opens a window with what's new, and **Update now** there downloads the new
+.exe, checks it against the SHA-256 that GitHub lists, puts it in place of the old one and
+restarts the app. The results are cleared, and the settings are kept. If anything goes wrong, the
+old version stays. The .exe keeps the name it had, also if that name has an old version number in it.
+
+Nothing is installed until you click **Update now**, and only the app's name and version are sent.
+Untick **Check for updates daily** at the bottom left to turn this off, or click **Check now** to
+look right away. This works while the repository is public.
+
 ## In Windows Explorer
 
 Tick **Explorer right-click menu** at the bottom left. Then right-click a folder, or the
@@ -202,13 +214,16 @@ Safeguards when removing files:
   them. `src/video.rs` reads videos; its tests use the two clips in `assets/test`.
 * `src/context_menu.rs` is the entry in Explorer's right-click menu.
 * `src/tray.rs` is the tray icon and `src/single_instance.rs` makes sure only one copy runs.
+* `src/update.rs` finds, checks and installs updates, and `src/app/update_ui.rs` shows them.
+* `CHANGELOG.md` says what's new. A release takes its notes from there, and so does the app.
 * `src/theme.rs` and `src/widgets.rs` are the look, shared with MoBe Bookmarks.
 * `assets/draw_icon.py` draws the icons: `app.ico` for the .exe and `icon16.png` to
   `icon512.png` (`pip install cairocffi`, then `python assets/draw_icon.py assets`).
   The window uses `icon256.png`, the tray uses `icon32.png`.
 
 `cargo test` runs the tests. `.github/workflows/build.yml` builds and tests the app on
-Windows for every push, and publishes a release when a tag such as `v0.10.0` is pushed.
+Windows for every push, and publishes a release when a tag such as `v0.11.0` is pushed.
+The tag must match the version in `Cargo.toml`, and `CHANGELOG.md` needs a section for it.
 
 ## License
 

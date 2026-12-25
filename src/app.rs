@@ -4,6 +4,7 @@
 
 mod compare;
 mod results;
+mod update_ui;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -59,6 +60,10 @@ struct Settings {
     hide_protected: bool,
     /// Closing the window hides it to the tray instead of quitting.
     close_to_tray: bool,
+    /// Ask GitHub for a newer version, once a day.
+    check_updates: bool,
+    /// The day of the last check, as 2026-12-25.
+    last_update_check: String,
     theme: ThemeChoice,
 }
 
@@ -80,6 +85,8 @@ impl Default for Settings {
             scroll_together: true,
             hide_protected: true,
             close_to_tray: true,
+            check_updates: true,
+            last_update_check: String::new(),
             theme: ThemeChoice::System,
         }
     }
@@ -181,6 +188,7 @@ pub struct App {
     /// What the list showed last, in list coordinates.
     list_view: Option<egui::Rect>,
     previews: compare::Previews,
+    updates: update_ui::Updates,
 }
 
 impl App {
@@ -244,6 +252,7 @@ impl App {
             filter_focused: false,
             list_view: None,
             previews: compare::Previews::new(),
+            updates: update_ui::Updates::new(),
         };
         if let Some(folder) = folder {
             app.scan_only(&cc.egui_ctx, folder);
@@ -644,6 +653,7 @@ impl App {
             ui.label(RichText::new(APP_NAME).font(theme::semibold(18.0)));
         });
         ui.add_space(12.0);
+        self.updates.available(ui);
         let wide = |ui: &mut Ui, text: &str, primary: bool| {
             let (fill, color) =
                 if primary { (theme::p().accent, Color32::WHITE) } else { (theme::p().app_bg, theme::p().text) };
@@ -800,10 +810,14 @@ impl App {
                     "Closing the window keeps the app and its results ready.\nTo quit, right-click the tray icon and choose Exit.",
                 );
             }
+            widgets::checkbox(ui, &mut s.check_updates, "Check for updates daily").on_hover_text(
+                "Asks GitHub whether there is a newer version. Nothing is installed until you say so.",
+            );
             let text = RichText::new(s.theme.label()).size(12.0).color(theme::p().text_2);
             if ui.add(egui::Button::new(text).frame(false)).clicked() {
                 s.theme = s.theme.next();
             }
+            self.updates.sidebar(ui);
         });
         ui.data_mut(|d| d.insert_temp(id, bottom.response.rect.height()));
         if changed {
@@ -1102,6 +1116,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll(ctx);
         self.handle_wakes(ctx);
+        self.handle_updates(ctx);
         self.handle_close(ctx, frame);
     }
 
@@ -1154,6 +1169,7 @@ impl eframe::App for App {
             .frame(Frame::new().fill(theme::p().app_bg))
             .show(ui, |ui| if self.results.is_some() { self.results_view(ui) } else { self.center(ui, frame) });
         self.dialogs(&ctx);
+        self.update_window(&ctx);
     }
 }
 
