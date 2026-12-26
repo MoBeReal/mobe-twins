@@ -4,6 +4,7 @@ use super::*;
 
 use eframe::egui::{Align2, CursorIcon, FontId, Pos2, Rect, Sense};
 
+use crate::skip::Skip;
 use crate::system;
 
 const GROUP_HEIGHT: f32 = 46.0;
@@ -88,6 +89,10 @@ pub struct Results {
     pub notes: Vec<String>,
     /// Files and folders that couldn't be read or moved.
     pub problems: Vec<String>,
+    /// How many files and folders the skip list left out.
+    pub skipped: (usize, usize),
+    /// The options that decided which files are listed; `None` if that isn't known.
+    pub listed_with: Option<(ScanOptions, Skip)>,
     /// The app can stay open for days, so the list says how old it is.
     checked_at: chrono::DateTime<chrono::Local>,
     pub elapsed: Duration,
@@ -114,6 +119,8 @@ impl Results {
             photo_notes: Vec::new(),
             notes: Vec::new(),
             problems,
+            skipped: (0, 0),
+            listed_with: None,
             checked_at: chrono::Local::now(),
             elapsed: Duration::ZERO,
         }
@@ -397,7 +404,11 @@ impl App {
     /// Folder, tabs, filter and sorting.
     fn header(&mut self, ui: &mut Ui) {
         let Some(r) = &self.results else { return };
-        let changed_folders = self.folders_changed();
+        let outdated = match (self.folders_changed(), self.options_changed()) {
+            (true, _) => Some("The folders changed. Scan again to update."),
+            (false, true) => Some("What to scan or skip changed. Scan again to update."),
+            (false, false) => None,
+        };
         let weak = |text: String| RichText::new(text).size(12.5).color(theme::p().text_2);
         let title = match &r.roots[..] {
             [only] => only.display().to_string(),
@@ -414,8 +425,16 @@ impl App {
                 r.checked_at.format("%Y-%m-%d %H:%M"),
                 r.elapsed.as_secs_f32()
             )));
-            if changed_folders {
-                ui.label(weak("The folders changed. Scan again to update.".into()).color(theme::p().warning));
+            if r.skipped != (0, 0) {
+                let (files, folders) = r.skipped;
+                let parts = [(files, "file"), (folders, "folder")].into_iter().filter(|(n, _)| *n > 0);
+                let text = parts.map(|(n, what)| count(n, what)).collect::<Vec<_>>().join(" and ");
+                if ui.link(weak(format!("Skipped {text}"))).on_hover_text("Open the skip list").clicked() {
+                    self.show_skip = true;
+                }
+            }
+            if let Some(text) = outdated {
+                ui.label(weak(text.into()).color(theme::p().warning));
             }
             let notes = r.all_notes().count();
             if notes > 0 {

@@ -352,7 +352,7 @@ mod tests {
 
     fn find_in(dir: &Path, min_score: f64, memory: &Memory) -> (Vec<Vec<String>>, PhotoResult) {
         let options = ScanOptions { subfolders: true, skip_hidden: false };
-        let files = list_files(dir, options, &AtomicBool::new(false), &mut |_| {}).unwrap().files;
+        let files = list_files(dir, options, &Default::default(), &AtomicBool::new(false), &mut |_| {}).unwrap().files;
         let result = find(&files, min_score, memory, &AtomicBool::new(false), &|_| {});
         let names = result.groups.iter().map(|g| g.files.iter().map(|&i| files[i].name.clone()).collect()).collect();
         (names, result)
@@ -400,7 +400,8 @@ mod tests {
 
         let memory = Memory::new(Some(store.clone()));
         let options = ScanOptions { subfolders: true, skip_hidden: false };
-        let files = list_files(&photos, options, &AtomicBool::new(false), &mut |_| {}).unwrap().files;
+        let files =
+            list_files(&photos, options, &Default::default(), &AtomicBool::new(false), &mut |_| {}).unwrap().files;
         assert!(memory.get(&files[0], || panic!("it is known")).is_some());
         assert_eq!(memory.alike(&files[0], &files[1]), Some(1.0));
         // A changed file is read again.

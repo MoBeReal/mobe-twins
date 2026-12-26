@@ -211,7 +211,7 @@ mod tests {
 
     fn run(dir: &Path) -> (Vec<Vec<String>>, ExactResult) {
         let options = ScanOptions { subfolders: true, skip_hidden: false };
-        let files = list_files(dir, options, &AtomicBool::new(false), &mut |_| {}).unwrap().files;
+        let files = list_files(dir, options, &Default::default(), &AtomicBool::new(false), &mut |_| {}).unwrap().files;
         let result = find(&files, &AtomicBool::new(false), &|_| {});
         let names = result.groups.iter().map(|g| g.files.iter().map(|&i| files[i].name.clone()).collect()).collect();
         (names, result)
@@ -276,7 +276,8 @@ mod tests {
             fs::write(dir.path().join(name), "hello").unwrap();
         }
         let options = ScanOptions { subfolders: true, skip_hidden: false };
-        let mut files = list_files(dir.path(), options, &AtomicBool::new(false), &mut |_| {}).unwrap().files;
+        let mut files =
+            list_files(dir.path(), options, &Default::default(), &AtomicBool::new(false), &mut |_| {}).unwrap().files;
         files[0].online_only = true;
         fs::remove_file(&files[2].path).unwrap();
         let result = find(&files, &AtomicBool::new(false), &|_| {});
