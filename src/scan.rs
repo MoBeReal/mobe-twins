@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use crate::Progress;
+use crate::skip::Skip;
 
 #[derive(Clone, Debug)]
 pub struct FileEntry {
@@ -29,6 +30,9 @@ pub struct Listing {
     pub files: Vec<FileEntry>,
     /// Folders and files that couldn't be read, with the reason.
     pub problems: Vec<String>,
+    /// Left out because of the skip list. What is in the folders isn't counted.
+    pub skipped_files: Vec<PathBuf>,
+    pub skipped_folders: Vec<PathBuf>,
 }
 
 /// Files that Windows and macOS create by themselves in many folders.
@@ -41,28 +45,33 @@ const SYSTEM_FOLDERS: [&str; 2] = ["$recycle.bin", "system volume information"];
 pub fn list_folders(
     folders: &[PathBuf],
     options: ScanOptions,
+    skip: &Skip,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Listing, String> {
     let real: Vec<PathBuf> = folders.iter().map(|f| real_path(f)).collect();
+    let chosen: HashSet<PathBuf> = real.iter().map(|r| comparable(r)).collect();
     let mut out = Listing::default();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     for (n, folder) in folders.iter().enumerate() {
         let before = out.files.len() as u64;
         let mut found =
-            list_files(folder, options, cancel, &mut |p| progress(Progress { done: before + p.done, ..p }))?;
+            list_files(folder, options, skip, cancel, &mut |p| progress(Progress { done: before + p.done, ..p }))?;
         let overlaps =
             (0..real.len()).any(|m| m != n && (is_inside(&real[m], &real[n]) || is_inside(&real[n], &real[m])));
         if overlaps {
             // Links aren't followed, so below the folder itself the path is the real one.
-            found.files.retain(|f| {
-                let below = f.path.strip_prefix(folder).unwrap_or(&f.path);
-                seen.insert(comparable(&real[n].join(below)))
-            });
+            let place = |path: &Path| comparable(&real[n].join(path.strip_prefix(folder).unwrap_or(path)));
+            found.files.retain(|f| seen.insert(place(&f.path)));
+            found.skipped_files.retain(|f| seen.insert(place(f)));
+            // A folder that was chosen itself is scanned after all.
+            found.skipped_folders.retain(|f| !chosen.contains(&place(f)) && seen.insert(place(f)));
             found.problems.retain(|p| !out.problems.contains(p));
         }
         out.files.append(&mut found.files);
         out.problems.append(&mut found.problems);
+        out.skipped_files.append(&mut found.skipped_files);
+        out.skipped_folders.append(&mut found.skipped_folders);
     }
     out.files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
@@ -81,7 +90,7 @@ pub fn is_inside(path: &Path, folder: &Path) -> bool {
 
 /// Windows doesn't tell capitals apart in paths, but `Path` does. Real paths also start with
 /// `\\?\` there, which other paths don't.
-fn comparable(path: &Path) -> PathBuf {
+pub(crate) fn comparable(path: &Path) -> PathBuf {
     if !cfg!(windows) {
         return path.to_path_buf();
     }
@@ -94,10 +103,12 @@ fn comparable(path: &Path) -> PathBuf {
 }
 
 /// Lists the files in `root`. Links and junctions are not followed, so a file is
-/// never found twice and the scan never leaves the chosen folder.
+/// never found twice and the scan never leaves the chosen folder. `root` itself is always
+/// listed, even if it's on the skip list: it was chosen for this scan.
 pub fn list_files(
     root: &Path,
     options: ScanOptions,
+    skip: &Skip,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Listing, String> {
@@ -107,6 +118,12 @@ pub fn list_files(
     fs::read_dir(root).map_err(|e| format!("Could not open {}: {e}", root.display()))?;
 
     let mut out = Listing::default();
+    let skip_folders = skip.comparable_folders();
+    let real_root = if skip_folders.is_empty() { PathBuf::new() } else { real_path(root) };
+    let skips_folder = |path: &Path| {
+        !skip_folders.is_empty()
+            && skip_folders.contains(&comparable(&real_root.join(path.strip_prefix(root).unwrap_or(path))))
+    };
     let mut todo = vec![root.to_path_buf()];
     while let Some(dir) = todo.pop() {
         if cancel.load(Ordering::Relaxed) {
@@ -143,9 +160,17 @@ pub fn list_files(
             }
             if meta.is_dir() {
                 if options.subfolders && !SYSTEM_FOLDERS.contains(&lower.as_str()) {
-                    todo.push(path);
+                    if skips_folder(&path) {
+                        out.skipped_folders.push(path);
+                    } else {
+                        todo.push(path);
+                    }
                 }
             } else if meta.is_file() && !SYSTEM_FILES.contains(&lower.as_str()) {
+                if skip.skips_file(&name, meta.len()) {
+                    out.skipped_files.push(path);
+                    continue;
+                }
                 out.files.push(FileEntry {
                     path,
                     name,
@@ -194,7 +219,7 @@ mod tests {
     use super::*;
 
     fn names(root: &Path, options: ScanOptions) -> Vec<String> {
-        let listing = list_files(root, options, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let listing = list_files(root, options, &Skip::default(), &AtomicBool::new(false), &mut |_| {}).unwrap();
         assert!(listing.problems.is_empty());
         listing.files.into_iter().map(|f| f.name).collect()
     }
@@ -233,7 +258,8 @@ mod tests {
         let options = ScanOptions { subfolders: true, skip_hidden: true };
         let list = |folders: &[&str], options| {
             let folders: Vec<PathBuf> = folders.iter().map(|f| dir.path().join(f)).collect();
-            let listing = list_folders(&folders, options, &AtomicBool::new(false), &mut |_| {}).unwrap();
+            let listing =
+                list_folders(&folders, options, &Skip::default(), &AtomicBool::new(false), &mut |_| {}).unwrap();
             listing.files.into_iter().map(|f| f.name).collect::<Vec<_>>()
         };
         assert_eq!(list(&["b", "a"], options), ["1.txt", "2.txt", "3.txt"]);
@@ -247,6 +273,43 @@ mod tests {
         {
             std::os::unix::fs::symlink(dir.path().join("a"), dir.path().join("other way")).unwrap();
             assert_eq!(list(&["a", "other way"], options), ["1.txt", "2.txt"]);
+        }
+    }
+
+    #[test]
+    fn leaves_out_what_is_on_the_skip_list() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a/big.txt", "a/small.txt", "a/x.tmp", "a/cache/1.txt", "a/cache/in/2.txt", "a/cache 2/3.txt"] {
+            let path = dir.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, if name.contains("small") { "x" } else { "larger" }).unwrap();
+        }
+        let options = ScanOptions { subfolders: true, skip_hidden: true };
+        let skip = Skip { folders: vec![dir.path().join("a/cache")], types: vec!["tmp".into()], smaller_than: 3 };
+        let list = |folders: &[&str], skip: &Skip| {
+            let folders: Vec<PathBuf> = folders.iter().map(|f| dir.path().join(f)).collect();
+            let l = list_folders(&folders, options, skip, &AtomicBool::new(false), &mut |_| {}).unwrap();
+            let names = l.files.into_iter().map(|f| f.name).collect::<Vec<_>>();
+            (names.join(" "), l.skipped_files.len(), l.skipped_folders.len())
+        };
+        assert_eq!(list(&["a"], &skip), ("big.txt 3.txt".into(), 2, 1));
+        // Overlapping folders don't count anything twice.
+        assert_eq!(list(&["a", "."], &skip), ("big.txt 3.txt".into(), 2, 1));
+        // A folder chosen for this scan is scanned, also when it's on the skip list or inside such a folder.
+        assert_eq!(list(&["a/cache"], &skip), ("1.txt 2.txt".into(), 0, 0));
+        assert_eq!(list(&["a/cache/in"], &skip), ("2.txt".into(), 0, 0));
+        for folders in [["a", "a/cache"], ["a/cache", "a"]] {
+            let (names, files, skipped) = list(&folders, &skip);
+            assert_eq!((names.split(' ').count(), files, skipped), (4, 2, 0));
+        }
+        // Another way to write the folder, and one that isn't there.
+        let other = dir.path().join("a/cache 2/../cache");
+        let skip = Skip { folders: vec![other, "/no/such/folder".into()], ..Default::default() };
+        assert_eq!(list(&["a"], &skip), ("big.txt 3.txt small.txt x.tmp".into(), 0, 1));
+        #[cfg(windows)]
+        {
+            let skip = Skip { folders: vec![dir.path().join("A/CACHE")], ..Default::default() };
+            assert_eq!(list(&["a"], &skip).2, 1);
         }
     }
 
@@ -266,6 +329,9 @@ mod tests {
     #[test]
     fn a_missing_folder_is_an_error() {
         let options = ScanOptions { subfolders: true, skip_hidden: true };
-        assert!(list_files(Path::new("/no/such/folder"), options, &AtomicBool::new(false), &mut |_| {}).is_err());
+        assert!(
+            list_files(Path::new("/no/such/folder"), options, &Skip::default(), &AtomicBool::new(false), &mut |_| {})
+                .is_err()
+        );
     }
 }

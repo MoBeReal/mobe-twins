@@ -150,7 +150,8 @@ mod tests {
             fs::write(dir.path().join(name), "hello").unwrap();
         }
         let options = ScanOptions { subfolders: true, skip_hidden: false };
-        let files = list_files(dir.path(), options, &AtomicBool::new(false), &mut |_| {}).unwrap().files;
+        let files =
+            list_files(dir.path(), options, &Default::default(), &AtomicBool::new(false), &mut |_| {}).unwrap().files;
         (dir, files)
     }
 
@@ -207,7 +208,8 @@ mod tests {
         fs::create_dir_all(inner.join("sub")).unwrap();
         fs::write(inner.join("sub/a"), "hello").unwrap();
         let options = ScanOptions { subfolders: true, skip_hidden: false };
-        let files = list_files(dir.path(), options, &AtomicBool::new(false), &mut |_| {}).unwrap().files;
+        let files =
+            list_files(dir.path(), options, &Default::default(), &AtomicBool::new(false), &mut |_| {}).unwrap().files;
         let mut result = remove(&files, &[], &HashSet::from([0]), |_| false, delete, |_| {});
         let roots = [dir.path().to_path_buf(), inner.clone()];
         remove_empty_folders(&roots, &files, &mut result, |p| fs::remove_dir_all(p).map_err(|e| e.to_string()));
@@ -226,7 +228,8 @@ mod tests {
             }
         }
         let options = ScanOptions { subfolders: true, skip_hidden: true };
-        let files = list_files(dir.path(), options, &AtomicBool::new(false), &mut |_| {}).unwrap().files;
+        let files =
+            list_files(dir.path(), options, &Default::default(), &AtomicBool::new(false), &mut |_| {}).unwrap().files;
         let ticked = (0..files.len()).filter(|&i| ticked.iter().any(|t| files[i].path == dir.path().join(t))).collect();
         let mut result = remove(&files, &[], &ticked, |_| false, delete, |_| {});
         let recycled = std::cell::RefCell::new(Vec::new());
@@ -288,6 +291,23 @@ mod tests {
         let mut result = remove(&files, &[], &HashSet::from([0]), |_| false, |_| Err("in use".into()), |_| {});
         remove_empty_folders(&[dir.path().to_path_buf()], &files, &mut result, |_| panic!("nothing to remove"));
         assert!(files[0].path.exists());
+    }
+
+    #[test]
+    fn a_folder_with_skipped_files_is_not_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        for name in ["kept.txt", "sub/copy.txt", "sub/skipped.tmp"] {
+            fs::write(dir.path().join(name), "same").unwrap();
+        }
+        let options = ScanOptions { subfolders: true, skip_hidden: false };
+        let skip = crate::skip::Skip { types: vec!["tmp".into()], ..Default::default() };
+        let files = list_files(dir.path(), options, &skip, &AtomicBool::new(false), &mut |_| {}).unwrap().files;
+        let copy = files.iter().position(|f| f.name == "copy.txt").unwrap();
+        fs::remove_file(&files[copy].path).unwrap();
+        let mut out = Removal { removed: vec![copy], ..Default::default() };
+        remove_empty_folders(&[dir.path().to_path_buf()], &files, &mut out, |_| panic!("not empty"));
+        assert!(dir.path().join("sub/skipped.tmp").exists());
     }
 
     #[test]

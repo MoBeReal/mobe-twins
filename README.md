@@ -34,6 +34,22 @@ Protected folders stay on the list, also after **Clear results** and after a res
 take them off with **×**. If one isn't there, such as a disk that isn't plugged in, the scan
 stops and says so.
 
+## Skip list
+
+Click **Skip list…** on the left to choose what every scan leaves out:
+
+* **Folders**, with everything in them. Add them with **Add folder…** or drop them on the
+  skip list's window.
+* **File types**, such as `tmp, log, iso`. Types that are the same count as one, so `jpg` also
+  skips `.jpeg`.
+* **Small files**, under 10 KB, 100 KB, 1 MB, 10 MB or 100 MB.
+
+The skip list is kept after a restart and also counts in **Never remove from here** folders. A
+folder that you put on the list of folders to check yourself is always scanned, even if it's also on the
+skip list. The line above the results says how much was skipped, and whether the list changed
+since the scan. Skipped files are never touched, and a folder that still has some in it
+doesn't count as empty.
+
 ## Build and run (Windows)
 
 ```
@@ -204,7 +220,7 @@ Safeguards when removing files:
 
 ## Code
 
-* `src/scan.rs` lists the files.
+* `src/scan.rs` lists the files. `src/skip.rs` is the skip list and `src/app/skip_ui.rs` its window.
 * `src/content.rs` finds exact copies and `src/names.rs` finds similar names,
   and `src/photos.rs` finds similar photos.
 * `src/remove.rs` moves files and emptied folders to the Recycle Bin. `src/export.rs` writes the CSV file.

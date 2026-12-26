@@ -3,6 +3,10 @@
 What's new in each version. The section of a version becomes its release notes on GitHub, which
 the app shows when it offers an update.
 
+## 0.12.0
+
+- **Skip list:** scans can leave out chosen folders, file types and small files. Open it with **Skip list…** on the left.
+
 ## 0.11.0
 
 - **Updates:** the app looks for a new version once a day, and can download and install it when you tell it to.

@@ -13,6 +13,7 @@ pub mod preview;
 pub mod remove;
 pub mod scan;
 pub mod single_instance;
+pub mod skip;
 pub mod system;
 pub mod theme;
 #[cfg(windows)]

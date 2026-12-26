@@ -4,6 +4,7 @@
 
 mod compare;
 mod results;
+mod skip_ui;
 mod update_ui;
 
 use std::collections::{HashMap, HashSet};
@@ -51,6 +52,10 @@ struct Settings {
     file_types: TypeMatch,
     subfolders: bool,
     skip_hidden: bool,
+    /// The skip list: folders, types as they were typed, and how many bytes a file must have.
+    skip_folders: Vec<PathBuf>,
+    skip_types: String,
+    skip_smaller_than: u64,
     hide_exact_in_names: bool,
     /// Folders left empty go to the Recycle Bin with the files.
     remove_empty_folders: bool,
@@ -80,6 +85,9 @@ impl Default for Settings {
             file_types: TypeMatch::SameKind,
             subfolders: true,
             skip_hidden: true,
+            skip_folders: Vec::new(),
+            skip_types: String::new(),
+            skip_smaller_than: 0,
             hide_exact_in_names: true,
             remove_empty_folders: true,
             scroll_together: true,
@@ -172,6 +180,8 @@ pub struct App {
     rows_changed: bool,
     confirm_remove: bool,
     show_notes: bool,
+    /// The window with the skip list is open.
+    show_skip: bool,
     /// The last thing that happened, at the bottom of the window.
     message: Option<String>,
     /// The file picked in the list or the Compare view (not the same as ticked).
@@ -243,6 +253,7 @@ impl App {
             rows_changed: true,
             confirm_remove: false,
             show_notes: false,
+            show_skip: false,
             message: None,
             selected: None,
             comparing: false,
@@ -387,6 +398,12 @@ impl App {
         self.results.as_ref().is_some_and(|r| {
             r.roots.len() != self.folders.len() || self.folders.iter().any(|f| !r.roots.contains(&f.path))
         })
+    }
+
+    /// The same for the options that decide which files are listed.
+    fn options_changed(&self) -> bool {
+        let now = (self.settings.scan_options(), self.settings.skip());
+        self.results.as_ref().is_some_and(|r| r.listed_with.as_ref().is_some_and(|then| *then != now))
     }
 
     fn scan(&mut self, ctx: &egui::Context) {
@@ -783,6 +800,8 @@ impl App {
         caption(ui, "Where");
         widgets::checkbox(ui, &mut s.subfolders, "Include subfolders");
         widgets::checkbox(ui, &mut s.skip_hidden, "Skip hidden files and folders");
+        self.skip_button(ui);
+        let s = &mut self.settings;
 
         // The app's own options sit at the bottom; their height is known from the last frame.
         let id = ui.scope_id().with("bottom");
@@ -1085,11 +1104,14 @@ fn run_scan(
     progress: &(dyn Fn(Progress) + Sync),
 ) -> Outcome {
     let started = Instant::now();
-    let listing = match scan::list_folders(&folders, settings.scan_options(), cancel, &mut |p| progress(p)) {
+    let (options, skip) = (settings.scan_options(), settings.skip());
+    let listing = match scan::list_folders(&folders, options, &skip, cancel, &mut |p| progress(p)) {
         Ok(listing) => listing,
         Err(e) => return Outcome::Failed(e),
     };
     let mut results = Results::new(folders, listing.files, listing.problems);
+    results.skipped = (listing.skipped_files.len(), listing.skipped_folders.len());
+    results.listed_with = Some((options, skip));
     if settings.exact {
         let found = content::find(&results.files, cancel, progress);
         results.set_exact(found);
@@ -1137,7 +1159,11 @@ impl eframe::App for App {
             if folders.is_empty() {
                 self.message = Some("That's a file. Drop a folder to check what's in it.".into());
             }
-            self.add_folders(&ctx, folders);
+            if self.show_skip {
+                self.skip_folders(folders);
+            } else {
+                self.add_folders(&ctx, folders);
+            }
         }
 
         egui::Panel::left("sidebar")
@@ -1169,6 +1195,7 @@ impl eframe::App for App {
             .frame(Frame::new().fill(theme::p().app_bg))
             .show(ui, |ui| if self.results.is_some() { self.results_view(ui) } else { self.center(ui, frame) });
         self.dialogs(&ctx);
+        self.skip_window(&ctx, frame);
         self.update_window(&ctx);
     }
 }

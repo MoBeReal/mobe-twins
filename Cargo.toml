@@ -1,6 +1,6 @@
 [package]
 name = "mobe-twins"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Finds duplicate files in one or more folders, by exact content, similar names and similar photos."

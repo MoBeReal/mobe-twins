@@ -174,6 +174,11 @@ pub fn find(
     NameResult { groups, cut_short: pairs_found.into_inner() >= MAX_PAIRS }
 }
 
+/// The file's type in lower case, with equal types merged (jpeg = jpg). Empty if it has none.
+pub fn file_type(name: &str) -> String {
+    split_name(name).1
+}
+
 /// Splits off the extension, in lower case and with equal types merged (jpeg = jpg).
 fn split_name(name: &str) -> (&str, String) {
     let path = Path::new(name);
