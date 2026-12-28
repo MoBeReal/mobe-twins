@@ -35,6 +35,17 @@ pub struct Listing {
     pub skipped_folders: Vec<PathBuf>,
 }
 
+/// One file that was chosen by itself.
+pub fn single_file(path: &Path) -> std::io::Result<FileEntry> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("it isn't a file"));
+    }
+    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+    let (size, modified) = (meta.len(), meta.modified().ok());
+    Ok(FileEntry { path: path.to_path_buf(), name, size, modified, online_only: is_online_only(&meta) })
+}
+
 /// Files that Windows and macOS create by themselves in many folders.
 const SYSTEM_FILES: [&str; 3] = ["thumbs.db", "desktop.ini", ".ds_store"];
 const SYSTEM_FOLDERS: [&str; 2] = ["$recycle.bin", "system volume information"];

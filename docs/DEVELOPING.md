@@ -87,6 +87,8 @@ the PATH), those are used.
 * `src/remove.rs` moves files and emptied folders to the Recycle Bin. `src/export.rs` writes the CSV file.
 * `src/app.rs` is the window, `src/app/results.rs` the list of results and
   `src/app/compare.rs` the Compare view and the keyboard shortcuts.
+* `src/app/pick.rs` compares files that were dropped or chosen, without a scan. It sets the scan's
+  results aside (`swap_scan`) and shows the files as one group in the Compare view.
 * `src/preview.rs` makes the previews and `src/documents.rs` reads documents for
   them. `src/video.rs` reads videos; its tests use the two clips in `assets/test`.
 * `src/context_menu.rs` is the entry in Explorer's right-click menu.

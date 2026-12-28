@@ -10,11 +10,14 @@ use crate::system;
 const GROUP_HEIGHT: f32 = 46.0;
 const FILE_HEIGHT: f32 = 30.0;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum Tab {
+    #[default]
     Exact,
     Names,
     Photos,
+    /// Files chosen by hand (see pick.rs). It has one group and only the Compare view.
+    Picked,
 }
 
 impl Tab {
@@ -80,6 +83,8 @@ pub struct Results {
     pub names_with: Option<NameOptions>,
     names_cut_short: bool,
     pub photos: Vec<SimilarGroup>,
+    /// The files chosen by hand, if any, as one group.
+    picked: Vec<SimilarGroup>,
     /// How alike photos had to be, in percent; `None` if they weren't compared.
     pub photos_with: Option<u32>,
     photos_cut_short: bool,
@@ -114,6 +119,7 @@ impl Results {
             names_with: None,
             names_cut_short: false,
             photos: Vec::new(),
+            picked: Vec::new(),
             photos_with: None,
             photos_cut_short: false,
             photo_notes: Vec::new(),
@@ -194,7 +200,7 @@ impl Results {
         let path = &self.files[i].path;
         match self.root_of(path) {
             Some(n) => self.real_roots[n].join(path.strip_prefix(&self.roots[n]).unwrap_or(path)),
-            None => path.clone(),
+            None => scan::real_path(path), // chosen by hand
         }
     }
 
@@ -225,6 +231,7 @@ impl Results {
             Tab::Exact => &[],
             Tab::Names => &self.names,
             Tab::Photos => &self.photos,
+            Tab::Picked => &self.picked,
         }
     }
 
@@ -232,7 +239,19 @@ impl Results {
         if tab == Tab::Exact { self.exact.len() } else { self.similar(tab).len() }
     }
 
-    fn index_exact(&mut self) {
+    /// Adds files chosen by hand to their group. The others keep their positions.
+    pub(super) fn add_picked(&mut self, new: Vec<FileEntry>) {
+        let files = Arc::make_mut(&mut self.files);
+        let added = files.len()..files.len() + new.len();
+        self.total_size += new.iter().map(|f| f.size).sum::<u64>();
+        files.extend(new);
+        match self.picked.first_mut() {
+            Some(group) => group.files.extend(added),
+            None => self.picked.push(SimilarGroup { files: added.collect(), score: 0.0 }),
+        }
+    }
+
+    pub(super) fn index_exact(&mut self) {
         self.exact_of = self.exact.iter().enumerate().flat_map(|(g, x)| x.files.iter().map(move |&i| (i, g))).collect();
     }
 
@@ -241,12 +260,13 @@ impl Results {
         for g in &mut self.exact {
             g.files.retain(|i| !removed.contains(i));
         }
-        for g in self.names.iter_mut().chain(&mut self.photos) {
+        for g in self.names.iter_mut().chain(&mut self.photos).chain(&mut self.picked) {
             g.files.retain(|i| !removed.contains(i));
         }
         self.exact.retain(|g| g.files.len() > 1);
         self.names.retain(|g| g.files.len() > 1);
         self.photos.retain(|g| g.files.len() > 1);
+        self.picked.retain(|g| !g.files.is_empty());
         self.index_exact();
         // Leave them out when names or photos are compared again. Positions must not change, so
         // they stay in the file list with an empty name.
@@ -266,6 +286,9 @@ impl Results {
 
     /// The groups of a tab that the list shows, before the filter.
     pub(super) fn visible(&self, tab: Tab, hide_exact: bool, hide_protected: bool) -> Vec<usize> {
+        if tab == Tab::Picked {
+            return (0..self.picked.len()).collect();
+        }
         let hidden = |g: usize| {
             (hide_exact && tab != Tab::Exact && self.all_identical(&self.similar(tab)[g]))
                 || (hide_protected && self.all_protected(self.group(tab, g)))
@@ -288,6 +311,10 @@ impl Results {
     /// files doesn't need that when each
     /// of its files has an exact copy, because then the exact groups see to it.
     pub fn protected_groups(&self) -> Vec<Vec<usize>> {
+        if !self.picked.is_empty() {
+            // Chosen and judged by the person, so one of them all is enough.
+            return self.picked.iter().map(|g| g.files.clone()).collect();
+        }
         let similar = self.names.iter().chain(&self.photos).map(|g| &g.files);
         let similar = similar.filter(|g| g.iter().any(|i| !self.exact_of.contains_key(i)));
         self.exact.iter().map(|g| &g.files).chain(similar).cloned().collect()
@@ -307,7 +334,7 @@ impl Results {
     pub(super) fn group(&self, tab: Tab, g: usize) -> &[usize] {
         match tab {
             Tab::Exact => &self.exact[g].files,
-            Tab::Names | Tab::Photos => &self.similar(tab)[g].files,
+            Tab::Names | Tab::Photos | Tab::Picked => &self.similar(tab)[g].files,
         }
     }
 
@@ -328,8 +355,17 @@ impl Results {
 impl App {
     pub(super) fn results_view(&mut self, ui: &mut Ui) {
         self.previews.poll(ui.ctx());
+        self.poll_check();
+        if self.waiting_view(ui) {
+            return;
+        }
         self.refresh_rows();
         self.handle_keys(ui.ctx());
+        if self.picked.is_some() && !self.comparing {
+            self.leave_picked();
+            ui.ctx().request_repaint();
+            return;
+        }
         if self.comparing && self.selected_row().is_some() {
             Frame::new()
                 .inner_margin(Margin { left: 20, right: 20, top: 16, bottom: 6 })
@@ -583,6 +619,7 @@ impl App {
                 }
                 Tab::Photos => "No similar photos found.",
                 Tab::Names => "No similar names found.",
+                Tab::Picked => "", // never shown as a list
             };
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new(text).size(15.0).color(theme::p().text_2));
@@ -649,7 +686,7 @@ impl App {
                 ));
                 format!("{} each, extra copies take {}", size(largest), size(r.extra_copies(&r.exact[group])))
             }
-            Tab::Names | Tab::Photos => {
+            Tab::Names | Tab::Photos | Tab::Picked => {
                 let g = &r.similar(self.tab)[group];
                 let name = |i: usize| r.files[i].name.to_lowercase();
                 let same = files.iter().all(|&i| name(i) == name(files[0]));
@@ -682,7 +719,7 @@ impl App {
         // For copies, the shortest name is usually the one without "(1)" or "Copy".
         let main = files.iter().min_by_key(|&&i| match self.tab {
             Tab::Exact => r.files[i].name.len(),
-            Tab::Names | Tab::Photos => r.files[i].path.as_os_str().len(),
+            Tab::Names | Tab::Photos | Tab::Picked => r.files[i].path.as_os_str().len(),
         });
         let title = main.map_or("", |&i| r.files[i].name.as_str());
         let title =

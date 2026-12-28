@@ -3,6 +3,7 @@
 //! system tray (Windows), with the results still there.
 
 mod compare;
+mod pick;
 mod results;
 mod skip_ui;
 mod update_ui;
@@ -171,6 +172,12 @@ pub struct App {
     /// The folders to scan, in the order they were added.
     folders: Vec<Folder>,
     results: Option<Results>,
+    /// Files chosen by hand are compared. `results` then holds those, not the scan's.
+    picked: Option<pick::Picked>,
+    /// Ask which files to compare.
+    choose_files: bool,
+    /// Ask which files to add to the ones that are compared.
+    add_files: bool,
     ticked: HashSet<usize>,
     tab: Tab,
     sort: Sort,
@@ -245,6 +252,9 @@ impl App {
             next_id: 0,
             folders,
             results: None,
+            picked: None,
+            choose_files: false,
+            add_files: false,
             ticked: HashSet::new(),
             tab: Tab::Exact,
             sort: Sort::Largest,
@@ -349,7 +359,7 @@ impl App {
             return false;
         }
         // Taken off the list and added again: still protected in the results that are shown.
-        let protected = self.results.as_ref().is_some_and(|r| r.protects(&folder));
+        let protected = self.scan_results().is_some_and(|r| r.protects(&folder));
         self.folders.push(Folder { path: folder, protected });
         self.remember_protected();
         true
@@ -373,6 +383,15 @@ impl App {
         }
         self.folders[n].protected = on;
         self.remember_protected();
+        self.protect_shown(n, on);
+        if self.picked.is_some() {
+            self.swap_scan();
+            self.protect_shown(n, on);
+            self.swap_scan();
+        }
+    }
+
+    fn protect_shown(&mut self, n: usize, on: bool) {
         if let Some(results) = &mut self.results {
             results.protect(&self.folders[n].path, on);
             self.ticked.retain(|&i| !results.is_protected(i));
@@ -410,6 +429,7 @@ impl App {
         if self.removing() || self.folders.is_empty() {
             return;
         }
+        self.leave_picked();
         self.message = None;
         self.results = None;
         self.ticked.clear();
@@ -430,6 +450,7 @@ impl App {
         if self.removing() {
             return;
         }
+        self.leave_picked();
         self.cancel();
         self.folders.retain(|f| f.protected);
         self.results = None;
@@ -506,6 +527,11 @@ impl App {
                 continue; // canceled or replaced meanwhile
             }
             self.job = None;
+            // Everything but a removal is about the scan, also while chosen files are compared.
+            let about_scan = !matches!(outcome, Outcome::Removed(_));
+            if about_scan {
+                self.swap_scan();
+            }
             self.rows_changed = true;
             match outcome {
                 Outcome::Scanned(mut results) => {
@@ -524,6 +550,9 @@ impl App {
                         });
                     }
                     self.results = Some(*results);
+                    if self.picked.is_some() {
+                        self.message = Some("The scan is done. Click Back to see what it found.".into());
+                    }
                     // In case a setting changed during the scan.
                     self.match_again(ctx);
                 }
@@ -552,6 +581,9 @@ impl App {
                 }
                 Outcome::Failed(error) => self.message = Some(error),
                 Outcome::Canceled => {}
+            }
+            if about_scan {
+                self.swap_scan();
             }
         }
         if self.job.is_some() {
@@ -623,7 +655,9 @@ impl App {
             }
         }
         self.message = Some(text);
+        let gone: Vec<PathBuf> = removal.removed.iter().map(|&i| results.files[i].path.clone()).collect();
         results.forget(&removal.removed.into_iter().collect());
+        self.forget_in_scan(&gone);
     }
 
     fn choose_folders(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
@@ -690,6 +724,9 @@ impl App {
             if wide(ui, if self.folders.is_empty() { "Choose folder…" } else { "Add folder…" }, nothing_to_check) {
                 self.choose_folders(&ctx, frame);
             }
+            if wide(ui, "Compare files…", false) {
+                self.choose_files = true;
+            }
             self.folder_list(ui);
             if !self.folders.is_empty() {
                 let scanning = self.scanning();
@@ -701,11 +738,15 @@ impl App {
                     }
                 } else {
                     ui.add_enabled_ui(!nothing_on, |ui| {
-                        if wide(ui, if self.results.is_some() { "Scan again" } else { "Scan" }, !nothing_to_check) {
+                        if wide(
+                            ui,
+                            if self.scan_results().is_some() { "Scan again" } else { "Scan" },
+                            !nothing_to_check,
+                        ) {
                             self.scan(&ctx);
                         }
                     });
-                    if self.results.is_some() && wide(ui, "Clear results", false) {
+                    if self.scan_results().is_some() && wide(ui, "Clear results", false) {
                         self.clear_results();
                     }
                 }
@@ -840,7 +881,9 @@ impl App {
         });
         ui.data_mut(|d| d.insert_temp(id, bottom.response.rect.height()));
         if changed {
+            self.swap_scan();
             self.match_again(&ctx);
+            self.swap_scan();
         }
     }
 
@@ -897,7 +940,8 @@ impl App {
     /// Shown before the first scan, and while a scan runs.
     fn center(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let hint = self.drop_hint(&ctx);
+        let hovering = hint.is_some();
         let color = if hovering { theme::p().accent } else { theme::p().border };
         let rect = ui.available_rect_before_wrap().shrink(24.0);
         let fill = if hovering { theme::p().accent_bg } else { Color32::TRANSPARENT };
@@ -926,22 +970,34 @@ impl App {
                         ui.label(weak(&text));
                     }
                     None => {
-                        let title = match (hovering, self.folders.iter().any(|f| !f.protected)) {
-                            (true, _) => "Release to add this folder",
-                            (false, false) => "Drop a folder here",
-                            (false, true) => "Drop more folders here, or click Scan",
+                        let title = if self.folders.iter().any(|f| !f.protected) {
+                            "Drop more folders here, or click Scan"
+                        } else {
+                            "Drop a folder to scan it, or files to compare them"
                         };
+                        let text = "Nothing is changed or removed by a scan or a comparison.";
+                        let (title, text) = hint.unwrap_or((title.into(), text));
                         ui.label(RichText::new(title).font(theme::semibold(18.0)));
-                        ui.label(weak("Nothing is changed or removed by a scan."));
+                        ui.label(weak(text));
                         ui.add_space(8.0);
-                        if widgets::primary_button(
-                            ui,
-                            if self.folders.is_empty() { "Choose folder…" } else { "Add folder…" },
-                        )
-                        .clicked()
-                        {
-                            self.choose_folders(&ctx, frame);
-                        }
+                        let folder = if self.folders.is_empty() { "Choose folder…" } else { "Add folder…" };
+                        let files = "Compare files…";
+                        // Both buttons in the middle. They are this much wider than their text.
+                        let text = |text: &str, font| widgets::text_galley(ui, text, font, Color32::WHITE).size().x;
+                        let width = text(folder, theme::semibold(14.0))
+                            + 28.0
+                            + text(files, egui::FontId::proportional(14.0))
+                            + 24.0
+                            + ui.spacing().item_spacing.x;
+                        ui.horizontal(|ui| {
+                            ui.add_space((ui.available_width() - width) / 2.0);
+                            if widgets::primary_button(ui, folder).clicked() {
+                                self.choose_folders(&ctx, frame);
+                            }
+                            if widgets::ghost_button(ui, files).clicked() {
+                                self.choose_files = true;
+                            }
+                        });
                         if let Some(message) = &self.message {
                             ui.add_space(8.0);
                             ui.label(weak(message));
@@ -957,18 +1013,24 @@ impl App {
         let Some(results) = &self.results else { return };
         let bytes: u64 = self.ticked.iter().map(|&i| results.files[i].size).sum();
         let removing = self.removing();
+        let picked = self.picked.is_some();
+        let files = self.picked_files().len();
         let mut save = false;
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !self.ticked.is_empty() {
-                    if widgets::danger_button(ui, "Move to Recycle Bin…").clicked() {
-                        self.confirm_remove = true;
-                    }
+                    // Moving files would end a scan that goes on behind the chosen files.
+                    ui.add_enabled_ui(!picked || self.job.is_none(), |ui| {
+                        let button = widgets::danger_button(ui, "Move to Recycle Bin…");
+                        if button.on_disabled_hover_text("Wait until the scan is done, or stop it.").clicked() {
+                            self.confirm_remove = true;
+                        }
+                    });
                     if widgets::ghost_button(ui, "Untick all").clicked() {
                         self.ticked.clear();
                     }
                 }
-                save = !removing && widgets::ghost_button(ui, "Save list…").clicked();
+                save = !removing && !picked && widgets::ghost_button(ui, "Save list…").clicked();
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     if let Some(job) = &self.job {
                         let p = job.progress.lock().unwrap().clone();
@@ -978,9 +1040,12 @@ impl App {
                         let text = format!("{} ticked, {}", count(self.ticked.len(), "file"), size(bytes));
                         ui.label(RichText::new(text).font(theme::semibold(14.0)));
                     } else {
-                        let text = self.message.as_deref().unwrap_or(
-                            "Tick the files you don't need.    ↑ ↓ choose   Space tick   Enter open   C compare",
-                        );
+                        let text = self.message.as_deref().unwrap_or(match (picked, files) {
+                            (true, 0) => "Only the comparison was cleared, not the files.",
+                            (true, 1) => "Add at least one more file to compare.",
+                            (true, _) => "Tick the files you don't need.",
+                            _ => "Tick the files you don't need.    ↑ ↓ choose   Space tick   Enter open   C compare",
+                        });
                         ui.add(egui::Label::new(RichText::new(text).color(theme::p().text_2)).truncate());
                     }
                 });
@@ -1000,44 +1065,58 @@ impl App {
             let mut answer = None;
             let groups = results.protected_groups();
             let full = remove::fully_ticked(groups.iter().map(Vec::as_slice), &self.ticked);
-            let by_name = self.ticked.iter().filter(|i| !results.exact_of.contains_key(i)).count();
+            let picked = self.picked.is_some();
+            // A chosen file can go together with its copies, so one that stays has to be a copy.
+            let has_copy = |i: &usize| match results.exact_of.get(i) {
+                Some(&g) if picked => results.exact[g].files.iter().any(|k| !self.ticked.contains(k)),
+                found => found.is_some(),
+            };
+            let by_name = self.ticked.iter().filter(|i| !has_copy(i)).count();
             let bytes: u64 = self.ticked.iter().map(|&i| results.files[i].size).sum();
             let frame = Frame::popup(&ctx.global_style()).inner_margin(24.0).corner_radius(12.0);
             egui::Modal::new(egui::Id::unique("confirm")).frame(frame).show(ctx, |ui| {
                 ui.set_width(440.0);
                 if full > 0 {
-                    ui.heading("Keep one file in each group");
-                    ui.label(format!(
-                        "Every file is ticked in {}. Untick the one to keep there, then try again.",
-                        count(full, "group")
-                    ));
+                    if picked {
+                        ui.heading("Keep at least one file");
+                        ui.label("Every file is ticked. Untick the one to keep, then try again.");
+                    } else {
+                        ui.heading("Keep one file in each group");
+                        ui.label(format!(
+                            "Every file is ticked in {}. Untick the one to keep there, then try again.",
+                            count(full, "group")
+                        ));
+                    }
                     ui.add_space(14.0);
                     if widgets::primary_button(ui, "OK").clicked() {
                         answer = Some(false);
                     }
                 } else {
                     ui.heading(format!("Move {} to the Recycle Bin?", count(self.ticked.len(), "file")));
-                    ui.label(format!(
-                        "This frees {} once the Recycle Bin is emptied. At least one file stays in every group.",
-                        size(bytes)
-                    ));
+                    let stays = if picked { "" } else { " At least one file stays in every group." };
+                    ui.label(format!("This frees {} once the Recycle Bin is emptied.{stays}", size(bytes)));
                     if by_name > 0 {
                         ui.add_space(4.0);
-                        let text = format!(
-                            "{} matched by name or by look only. The content may not be the same as in the file you keep.",
-                            if by_name == 1 { "1 file was".into() } else { format!("{} files were", number(by_name)) }
-                        );
+                        let text = if picked {
+                            let has = if by_name == 1 { "has" } else { "have" };
+                            format!("{} {has} no exact copy among the files you keep.", count(by_name, "file"))
+                        } else {
+                            let were = if by_name == 1 { "1 file was".into() } else { format!("{} files were", number(by_name)) };
+                            format!("{were} matched by name or by look only. The content may not be the same as in the file you keep.")
+                        };
                         Frame::new().fill(theme::p().warning_bg).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
                             ui.label(RichText::new(text).color(theme::p().warning));
                         });
                     }
-                    ui.add_space(6.0);
-                    widgets::checkbox(
-                        ui,
-                        &mut self.settings.remove_empty_folders,
-                        "Also move folders that are left empty",
-                    )
-                    .on_hover_text("The folders you scanned always stay, and so do folders that were already empty.");
+                    if !picked {
+                        ui.add_space(6.0);
+                        widgets::checkbox(
+                            ui,
+                            &mut self.settings.remove_empty_folders,
+                            "Also move folders that are left empty",
+                        )
+                        .on_hover_text("The folders you scanned always stay, and so do folders that were already empty.");
+                    }
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
                         if widgets::danger_button(ui, "Move to Recycle Bin").clicked() {
@@ -1155,14 +1234,10 @@ impl eframe::App for App {
         }
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() {
-            let folders: Vec<PathBuf> = dropped.into_iter().filter(|p| p.is_dir()).collect();
-            if folders.is_empty() {
-                self.message = Some("That's a file. Drop a folder to check what's in it.".into());
-            }
             if self.show_skip {
-                self.skip_folders(folders);
+                self.skip_folders(dropped.into_iter().filter(|p| p.is_dir()).collect());
             } else {
-                self.add_folders(&ctx, folders);
+                self.dropped(&ctx, dropped);
             }
         }
 
@@ -1191,9 +1266,16 @@ impl eframe::App for App {
                 )
                 .show(ui, |ui| self.bottom_bar(ui, frame));
         }
-        egui::CentralPanel::default()
+        let central = egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::p().app_bg))
             .show(ui, |ui| if self.results.is_some() { self.results_view(ui) } else { self.center(ui, frame) });
+        if self.results.is_some() || self.job.is_some() {
+            self.drop_overlay(ui, central.response.rect);
+        }
+        let (choose, add) = (std::mem::take(&mut self.choose_files), std::mem::take(&mut self.add_files));
+        if choose || add {
+            self.choose_files(&ctx, frame, add);
+        }
         self.dialogs(&ctx);
         self.skip_window(&ctx, frame);
         self.update_window(&ctx);
