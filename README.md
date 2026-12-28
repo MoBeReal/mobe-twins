@@ -2,6 +2,8 @@
 
 A Windows app that finds duplicate files in one or more folders: by exact content, by similar names, and by similar photos. Files only go to the Recycle Bin, and only after you tick them and confirm.
 
+![Three similar photos compared side by side in MoBe Twins](docs/screenshot.png)
+
 ## Download
 
 Get the latest `MoBeTwins-…-windows-x64.exe` from [Releases](https://github.com/MoBeReal/mobe-twins/releases). There's nothing to install: put it anywhere and double-click it. Windows may warn about an unknown publisher the first time, because the program isn't digitally signed: choose **More info**, then **Run anyway**.
