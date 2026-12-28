@@ -455,7 +455,8 @@ impl App {
         let mut buttons = |ui: &mut Ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if picked {
-                    add = widgets::ghost_button(ui, "Add files…").on_hover_text("Or drop them here").clicked();
+                    add =
+                        widgets::ghost_button(ui, "Add files…").on_hover_text("Next to the files shown here").clicked();
                     let hint = "Clears the comparison, so that you can drop other files.\nThe files themselves stay.";
                     reset = widgets::ghost_button(ui, "Reset").on_hover_text(hint).clicked();
                 } else {
@@ -576,7 +577,7 @@ impl App {
         if let Some(step) = go {
             self.step_group(step);
         }
-        self.choose_files |= add;
+        self.add_files |= add;
         if reset {
             self.reset_picked();
         }

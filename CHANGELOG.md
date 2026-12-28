@@ -5,7 +5,7 @@ the app shows when it offers an update.
 
 ## 0.13.0
 
-- **Compare files without a scan:** drop a few files on the window, such as videos that look alike, and they open side by side right away. **Compare files…** does the same, and **Reset** makes room for other files. The results of a scan are still there when you go back.
+- **Compare files without a scan:** drop a few files on the window, such as videos that look alike, and they open side by side right away. **Compare files…** does the same. Dropping other files starts a new comparison, **Add files…** adds to it, and **Reset** clears it. The results of a scan are still there when you go back.
 
 ## 0.12.0
 

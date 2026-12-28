@@ -77,13 +77,22 @@ impl App {
         }
     }
 
-    /// Shows these files side by side, next to the ones that are already compared.
-    pub(super) fn pick(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+    /// Whether new files take the place of the ones shown. A single file still waits for
+    /// another one, so those join it.
+    fn replaces(&self) -> bool {
+        self.picked_files().len() > 1
+    }
+
+    /// Shows these files side by side: next to the ones that are already compared if `add` is
+    /// set, and otherwise as a new comparison (see `replaces`).
+    pub(super) fn pick(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, add: bool) {
         if self.removing() || paths.is_empty() {
             return;
         }
         let shown = self.results.as_ref().map(|r| r.files.clone()).unwrap_or_default();
-        let mut there: Vec<FileEntry> = self.picked_files().iter().map(|&i| shown[i].clone()).collect();
+        let replace = !add && self.replaces();
+        let kept = if replace { &[] } else { self.picked_files() };
+        let mut there: Vec<FileEntry> = kept.iter().map(|&i| shown[i].clone()).collect();
         let first_new = there.len();
         let (mut twice, mut too_many, mut unread) = (0, 0, Vec::new());
         for path in paths {
@@ -103,6 +112,10 @@ impl App {
         if too_many > 0 {
             let left_out = count(too_many, "file");
             notes.push(format!("{left_out} left out: at most {MOST} fit here. Drop their folder to scan them all."));
+        }
+        // If none of them can be read, the files shown stay.
+        if replace && !new.is_empty() {
+            self.reset_picked();
         }
         self.message = (!notes.is_empty()).then(|| notes.join(" "));
         if new.is_empty() {
@@ -290,14 +303,14 @@ impl App {
         Some((text.into(), hint, false))
     }
 
-    pub(super) fn choose_files(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+    pub(super) fn choose_files(&mut self, ctx: &egui::Context, frame: &eframe::Frame, add: bool) {
         let mut dialog = rfd::FileDialog::new().set_title("Choose the files to compare").set_parent(frame);
         let last = self.picked_files().last().and_then(|&i| self.results.as_ref()?.files[i].path.parent());
         if let Some(folder) = last.or(self.folders.last().map(|f| f.path.as_path())) {
             dialog = dialog.set_directory(folder);
         }
         if let Some(files) = dialog.pick_files() {
-            self.pick(ctx, files);
+            self.pick(ctx, files, add);
         }
     }
 
@@ -305,7 +318,7 @@ impl App {
     pub(super) fn dropped(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
         let (folders, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.is_dir());
         if folders.is_empty() {
-            self.pick(ctx, files);
+            self.pick(ctx, files, false);
         } else {
             self.add_folders(ctx, folders);
             if !files.is_empty() && !self.removing() {
@@ -324,7 +337,7 @@ impl App {
         Some(drop_words(
             held.iter().filter(|d| **d).count(),
             held.iter().filter(|d| !**d).count(),
-            !self.picked_files().is_empty(),
+            self.picked_files().len(),
         ))
     }
 
@@ -352,11 +365,15 @@ fn same(a: &FileEntry, b: &FileEntry) -> bool {
         || (!a.online_only && !b.online_only && same_file::is_same_file(&a.path, &b.path).unwrap_or(false))
 }
 
-fn drop_words(folders: usize, files: usize, comparing: bool) -> (String, &'static str) {
+fn drop_words(folders: usize, files: usize, shown: usize) -> (String, &'static str) {
     let nothing = "Nothing is changed or removed by this.";
     match (folders, files) {
-        (0, 1) if !comparing => ("Release to compare this file".into(), "Then add the file to compare it with."),
-        (0, n) if comparing => (format!("Release to add {}", count(n, "file")), "Next to what is shown here."),
+        (0, n) if shown == 1 => (format!("Release to add {}", count(n, "file")), "Next to the file shown here."),
+        (0, n) if shown > 1 => (
+            format!("Release to compare {}", count(n, "file")),
+            "In place of the files shown here. To keep those, use Add files…",
+        ),
+        (0, 1) => ("Release to compare this file".into(), "Then add the file to compare it with."),
         (0, n) => {
             (format!("Release to compare {}", count(n, "file")), "They open side by side right away, without a scan.")
         }
@@ -397,6 +414,11 @@ mod tests {
         fn drop(&mut self, names: &[&str]) {
             let paths = names.iter().map(|n| self.dir.path().join(n)).collect();
             self.app.dropped(&self.ctx, paths);
+        }
+
+        fn add(&mut self, names: &[&str]) {
+            let paths = names.iter().map(|n| self.dir.path().join(n)).collect();
+            self.app.pick(&self.ctx, paths, true);
         }
 
         fn frame(&mut self, key: Option<egui::Key>) {
@@ -460,7 +482,7 @@ mod tests {
         t.checked();
         assert_eq!(t.verdict(), "No exact copies");
 
-        t.drop(&["c.txt"]);
+        t.add(&["c.txt"]);
         t.checked();
         assert_eq!(t.verdict(), "Some are exact copies");
         t.app.take_out(1);
@@ -468,7 +490,7 @@ mod tests {
         assert_eq!((t.names(), t.verdict()), (vec!["a.mp4".into(), "c.txt".into()], "Exact copies".into()));
 
         // One that was taken out can come back.
-        t.drop(&["y/b.mp4", "nothing here.txt"]);
+        t.add(&["y/b.mp4", "nothing here.txt"]);
         t.frame(None);
         assert_eq!(t.names(), ["a.mp4", "c.txt", "b.mp4"]);
         assert!(t.app.message.as_ref().unwrap().contains("can't be read"));
@@ -493,6 +515,38 @@ mod tests {
         assert!(t.app.picked.is_none() && t.app.results.is_none());
         t.drop(&["no such file"]);
         assert!(t.app.picked.is_none() && t.app.message.is_some());
+    }
+
+    #[test]
+    fn a_drop_starts_a_new_comparison() {
+        let mut t = Test::new(&[("a.txt", "same"), ("b.txt", "same"), ("c.txt", "one"), ("d.txt", "two")]);
+        // One at a time: the second joins the first.
+        t.drop(&["a.txt"]);
+        t.drop(&["b.txt"]);
+        t.frame(None);
+        assert_eq!(t.names(), ["a.txt", "b.txt"]);
+        t.checked();
+        t.app.toggle_tick(0);
+
+        // Nothing that can be read: the files shown stay, with their ticks.
+        t.drop(&["no such file"]);
+        t.frame(None);
+        assert_eq!((t.names().len(), t.app.ticked.len()), (2, 1));
+
+        // One of the files shown can be in the new comparison too.
+        t.drop(&["c.txt", "d.txt", "b.txt"]);
+        t.frame(None);
+        assert_eq!(t.names(), ["c.txt", "d.txt", "b.txt"]);
+        assert!(t.app.ticked.is_empty() && t.app.message.is_none() && t.app.selected == Some(0));
+        t.checked();
+        assert_eq!(t.verdict(), "No exact copies");
+
+        t.add(&["a.txt"]);
+        t.checked();
+        assert_eq!((t.names().len(), t.verdict()), (4, "Some are exact copies".into()));
+        t.drop(&["c.txt"]);
+        t.frame(None);
+        assert_eq!(t.names(), ["c.txt"]);
     }
 
     #[test]
@@ -626,18 +680,20 @@ mod tests {
         t.checked();
         assert_eq!(t.verdict(), "100% alike");
         // An empty page says nothing.
-        t.drop(&["empty.png"]);
+        t.add(&["empty.png"]);
         t.checked();
         assert_eq!(t.verdict(), "No exact copies");
     }
 
     #[test]
     fn says_what_a_drop_does() {
-        let words = |folders, files, comparing| drop_words(folders, files, comparing).0;
-        assert_eq!(words(0, 3, false), "Release to compare 3 files");
-        assert_eq!(words(0, 1, false), "Release to compare this file");
-        assert_eq!(words(0, 1, true), "Release to add 1 file");
-        assert_eq!(words(1, 0, true), "Release to add this folder");
-        assert_eq!(words(2, 5, false), "Release to add 2 folders");
+        let words = |folders, files, shown| drop_words(folders, files, shown).0;
+        assert_eq!(words(0, 3, 0), "Release to compare 3 files");
+        assert_eq!(words(0, 3, 2), "Release to compare 3 files");
+        assert!(drop_words(0, 3, 2).1.starts_with("In place of"));
+        assert_eq!(words(0, 1, 0), "Release to compare this file");
+        assert_eq!(words(0, 1, 1), "Release to add 1 file");
+        assert_eq!(words(1, 0, 2), "Release to add this folder");
+        assert_eq!(words(2, 5, 0), "Release to add 2 folders");
     }
 }

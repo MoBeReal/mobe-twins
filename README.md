@@ -14,7 +14,7 @@ Get the latest `MoBeTwins-…-windows-x64.exe` from [Releases](https://github.co
 2. Tick the files you don't need. **Compare** shows the files of a group side by side, and **Tick the extra copies** ticks all but one of each group of exact copies.
 3. Click **Move to Recycle Bin…** and confirm.
 
-**To compare a few files without a scan**, drop them on the window or click **Compare files…**. They open side by side, up to 12 at a time, and you can drop more to add them. **Reset** clears them for other files, and **Back** returns to the results of your scan.
+**To compare a few files without a scan**, drop them on the window or click **Compare files…**. They open side by side, up to 12 at a time. Dropping other files starts a new comparison, and **Add files…** adds to it. **Reset** clears it, and **Back** returns to the results of your scan.
 
 **Never remove from here** protects a folder, such as your main archive: its files are compared, but can't be ticked. To clear out of Downloads what the archive already has, add both folders, protect the archive, scan, and tick the extra copies.
 

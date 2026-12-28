@@ -176,6 +176,8 @@ pub struct App {
     picked: Option<pick::Picked>,
     /// Ask which files to compare.
     choose_files: bool,
+    /// Ask which files to add to the ones that are compared.
+    add_files: bool,
     ticked: HashSet<usize>,
     tab: Tab,
     sort: Sort,
@@ -252,6 +254,7 @@ impl App {
             results: None,
             picked: None,
             choose_files: false,
+            add_files: false,
             ticked: HashSet::new(),
             tab: Tab::Exact,
             sort: Sort::Largest,
@@ -1269,8 +1272,9 @@ impl eframe::App for App {
         if self.results.is_some() || self.job.is_some() {
             self.drop_overlay(ui, central.response.rect);
         }
-        if std::mem::take(&mut self.choose_files) {
-            self.choose_files(&ctx, frame);
+        let (choose, add) = (std::mem::take(&mut self.choose_files), std::mem::take(&mut self.add_files));
+        if choose || add {
+            self.choose_files(&ctx, frame, add);
         }
         self.dialogs(&ctx);
         self.skip_window(&ctx, frame);
