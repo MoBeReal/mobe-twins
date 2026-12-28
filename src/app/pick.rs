@@ -16,6 +16,8 @@ pub(super) struct Picked {
     check: Option<Check>,
     /// Some contents could not be compared.
     unsure: bool,
+    /// Reset was clicked: no files, and the next ones can be dropped.
+    waiting: bool,
 }
 
 #[derive(Default)]
@@ -68,7 +70,7 @@ impl App {
     }
 
     /// The chosen files that are shown now.
-    fn picked_files(&self) -> &[usize] {
+    pub(super) fn picked_files(&self) -> &[usize] {
         match (&self.picked, &self.results) {
             (Some(_), Some(r)) => r.similar(Tab::Picked).first().map_or(&[], |g| &g.files),
             _ => &[],
@@ -110,11 +112,14 @@ impl App {
         self.confirm_remove = false;
         self.show_notes = false;
         if self.picked.is_none() {
-            self.picked = Some(Picked { aside: Aside::default(), check: None, unsure: false });
+            self.picked = Some(Picked { aside: Aside::default(), check: None, unsure: false, waiting: false });
             self.swap_scan();
             self.previews.clear();
             self.results = Some(Results::new(Vec::new(), Vec::new(), Vec::new()));
             self.tab = Tab::Picked;
+        }
+        if let Some(picked) = &mut self.picked {
+            picked.waiting = false;
         }
         let results = self.results.as_mut().expect("chosen files are shown");
         let first = results.files.len();
@@ -155,6 +160,52 @@ impl App {
         self.ticked.remove(&i);
         self.rows_changed = true;
         self.message = None;
+    }
+
+    /// Clears the comparison, for other files. The files stay, and so do the scan's results.
+    pub(super) fn reset_picked(&mut self) {
+        if self.removing() {
+            return;
+        }
+        let Some(picked) = &mut self.picked else { return };
+        picked.check = None;
+        picked.unsure = false;
+        picked.waiting = true;
+        self.results = Some(Results::new(Vec::new(), Vec::new(), Vec::new()));
+        self.previews.clear();
+        self.scrolls.clear();
+        self.ticked.clear();
+        self.rows.clear();
+        self.selected = None;
+        self.confirm_remove = false;
+        self.show_notes = false;
+        self.message = None;
+    }
+
+    /// Shown after a reset. False if there are files to show.
+    pub(super) fn waiting_view(&mut self, ui: &mut Ui) -> bool {
+        if !self.picked.as_ref().is_some_and(|p| p.waiting) {
+            return false;
+        }
+        // Escape closes a window that is open first.
+        let mut back = !self.show_skip
+            && !self.updates.is_open()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        Frame::new().inner_margin(Margin { left: 20, right: 20, top: 16, bottom: 16 }).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                back |= widgets::ghost_button(ui, "‹  Back").on_hover_text("Esc").clicked();
+                ui.add_space(8.0);
+                ui.label(RichText::new("No files yet").font(theme::semibold(16.0)));
+            });
+            ui.add_space(8.0);
+            let rect = ui.available_rect_before_wrap();
+            self.choose_files |= compare::empty_place(ui, rect, "Drop the files to compare");
+        });
+        if back {
+            self.leave_picked();
+            ui.ctx().request_repaint();
+        }
+        true
     }
 
     fn start_check(&mut self, ctx: &egui::Context) {
@@ -273,7 +324,7 @@ impl App {
         Some(drop_words(
             held.iter().filter(|d| **d).count(),
             held.iter().filter(|d| !**d).count(),
-            self.picked.is_some(),
+            !self.picked_files().is_empty(),
         ))
     }
 
@@ -362,6 +413,7 @@ mod tests {
             let app = &mut self.app;
             let mut output = self.ctx.run_ui(input, |ui| {
                 if app.results.is_some() {
+                    app.bottom_bar(ui, &eframe::Frame::_new_kittest());
                     app.results_view(ui);
                 }
             });
@@ -441,6 +493,31 @@ mod tests {
         assert!(t.app.picked.is_none() && t.app.results.is_none());
         t.drop(&["no such file"]);
         assert!(t.app.picked.is_none() && t.app.message.is_some());
+    }
+
+    #[test]
+    fn reset_waits_for_other_files() {
+        let mut t = Test::new(&[("in/a.txt", "same"), ("in/b.txt", "same"), ("c.txt", "other")]);
+        t.drop(&["in"]);
+        t.wait(|app| app.results.is_some());
+        t.drop(&["in/a.txt", "in/b.txt"]);
+        t.frame(None);
+        t.app.toggle_tick(0);
+        t.app.reset_picked();
+        t.frame(None);
+        assert!(t.app.picked.is_some() && t.names().is_empty() && t.app.ticked.is_empty());
+        assert_eq!(t.app.scan_results().unwrap().exact.len(), 1, "the scan stays");
+        assert!(t.dir.path().join("in/a.txt").exists());
+
+        t.drop(&["c.txt", "in/b.txt"]);
+        t.checked();
+        t.frame(None);
+        assert_eq!((t.names(), t.verdict()), (vec!["c.txt".into(), "b.txt".into()], "No exact copies".into()));
+
+        t.app.reset_picked();
+        t.frame(Some(egui::Key::Escape));
+        assert!(t.app.picked.is_none());
+        assert_eq!(t.app.results.as_ref().unwrap().exact.len(), 1);
     }
 
     #[test]

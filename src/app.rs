@@ -1011,7 +1011,7 @@ impl App {
         let bytes: u64 = self.ticked.iter().map(|&i| results.files[i].size).sum();
         let removing = self.removing();
         let picked = self.picked.is_some();
-        let alone = picked && results.group(Tab::Picked, 0).len() == 1;
+        let files = self.picked_files().len();
         let mut save = false;
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1037,9 +1037,10 @@ impl App {
                         let text = format!("{} ticked, {}", count(self.ticked.len(), "file"), size(bytes));
                         ui.label(RichText::new(text).font(theme::semibold(14.0)));
                     } else {
-                        let text = self.message.as_deref().unwrap_or(match (picked, alone) {
-                            (true, true) => "Add at least one more file to compare.",
-                            (true, false) => "Tick the files you don't need.",
+                        let text = self.message.as_deref().unwrap_or(match (picked, files) {
+                            (true, 0) => "Only the comparison was cleared, not the files.",
+                            (true, 1) => "Add at least one more file to compare.",
+                            (true, _) => "Tick the files you don't need.",
                             _ => "Tick the files you don't need.    ↑ ↓ choose   Space tick   Enter open   C compare",
                         });
                         ui.add(egui::Label::new(RichText::new(text).color(theme::p().text_2)).truncate());

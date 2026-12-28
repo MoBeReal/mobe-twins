@@ -356,6 +356,9 @@ impl App {
     pub(super) fn results_view(&mut self, ui: &mut Ui) {
         self.previews.poll(ui.ctx());
         self.poll_check();
+        if self.waiting_view(ui) {
+            return;
+        }
         self.refresh_rows();
         self.handle_keys(ui.ctx());
         if self.picked.is_some() && !self.comparing {

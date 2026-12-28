@@ -448,6 +448,7 @@ impl App {
         let mut go: Option<isize> = None;
         let mut back = false;
         let mut add = false;
+        let mut reset = false;
         let verdict = self.verdict();
         // In a narrow window the buttons get a line of their own.
         let narrow = ui.available_width() < 860.0;
@@ -455,6 +456,8 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if picked {
                     add = widgets::ghost_button(ui, "Add files…").on_hover_text("Or drop them here").clicked();
+                    let hint = "Clears the comparison, so that you can drop other files.\nThe files themselves stay.";
+                    reset = widgets::ghost_button(ui, "Reset").on_hover_text(hint).clicked();
                 } else {
                     ui.add_enabled_ui(position + 1 < headers.len(), |ui| {
                         if widgets::ghost_button(ui, "Next  ›").on_hover_text("↓").clicked() {
@@ -529,7 +532,7 @@ impl App {
                 }
                 if picked && files.len() == 1 {
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height - 4.0), Sense::hover());
-                    add |= empty_place(ui, rect);
+                    add |= empty_place(ui, rect, "Drop the file to compare it with");
                 }
             });
         });
@@ -574,6 +577,9 @@ impl App {
             self.step_group(step);
         }
         self.choose_files |= add;
+        if reset {
+            self.reset_picked();
+        }
         if back {
             self.comparing = false;
             self.scroll_to_selected = true;
@@ -816,8 +822,8 @@ impl App {
     }
 }
 
-/// Next to a single chosen file. True when its button is clicked.
-fn empty_place(ui: &mut Ui, rect: Rect) -> bool {
+/// Next to a single chosen file, or in place of all of them. True when its button is clicked.
+pub(super) fn empty_place(ui: &mut Ui, rect: Rect, title: &str) -> bool {
     let c = theme::p();
     let r = rect.shrink(1.0);
     let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
@@ -825,7 +831,7 @@ fn empty_place(ui: &mut Ui, rect: Rect) -> bool {
     let middle = Rect::from_center_size(rect.center(), Vec2::new(rect.width() - 32.0, 110.0));
     let builder = egui::UiBuilder::new().max_rect(middle).layout(egui::Layout::top_down(egui::Align::Center));
     ui.scope_builder(builder, |ui| {
-        ui.label(RichText::new("Drop the file to compare it with").font(theme::semibold(16.0)));
+        ui.label(RichText::new(title).font(theme::semibold(16.0)));
         ui.label(RichText::new("You can drop several, from different folders.").color(c.text_2));
         ui.add_space(8.0);
         widgets::primary_button(ui, "Choose files…").clicked()
