@@ -297,7 +297,9 @@ impl Memory {
 
     /// How alike two photos are, if both were read before.
     pub fn alike(&self, a: &FileEntry, b: &FileEntry) -> Option<f64> {
-        Some(alike(&self.get(a, || None)?, &self.get(b, || None)?))
+        let (a, b) = (self.get(a, || None)?, self.get(b, || None)?);
+        // Empty pages and tiny pictures have no shape: they say nothing.
+        (a.shape > 0.0 && b.shape > 0.0).then(|| alike(&a, &b))
     }
 
     fn save(&self) {

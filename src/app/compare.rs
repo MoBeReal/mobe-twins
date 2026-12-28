@@ -311,6 +311,9 @@ impl App {
     }
 
     fn step_group(&mut self, step: isize) {
+        if self.picked.is_some() {
+            return; // the only group
+        }
         let headers: Vec<usize> = (0..self.rows.len()).filter(|&i| self.rows[i].file.is_none()).collect();
         let current = self.selected_row().map(|row| self.group_rows(row).start - 1);
         let n = match current.and_then(|h| headers.iter().position(|&x| x == h)) {
@@ -409,6 +412,7 @@ impl App {
         let rows = self.group_rows(row);
         let files: Vec<usize> = self.rows[rows.clone()].iter().filter_map(|r| r.file).collect();
         let headers: Vec<usize> = (0..self.rows.len()).filter(|&i| self.rows[i].file.is_none()).collect();
+        let picked = self.picked.is_some();
         let position = headers.iter().position(|&h| h == rows.start - 1).unwrap_or(0);
 
         // This group's previews, and the next group's so that they are ready.
@@ -430,7 +434,7 @@ impl App {
 
         // How alike the files are, for the top line.
         let group = self.rows[rows.start - 1].group;
-        let alike = r.similar(self.tab).get(group).map(|g| {
+        let alike = r.similar(self.tab).get(group).filter(|_| !picked).map(|g| {
             let least = if files.len() > 2 { "At least " } else { "" };
             let percent = export::percent(g.score);
             if self.tab == Tab::Photos {
@@ -443,20 +447,26 @@ impl App {
         // Top line
         let mut go: Option<isize> = None;
         let mut back = false;
+        let mut add = false;
+        let verdict = self.verdict();
         // In a narrow window the buttons get a line of their own.
         let narrow = ui.available_width() < 860.0;
         let mut buttons = |ui: &mut Ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_enabled_ui(position + 1 < headers.len(), |ui| {
-                    if widgets::ghost_button(ui, "Next  ›").on_hover_text("↓").clicked() {
-                        go = Some(1);
-                    }
-                });
-                ui.add_enabled_ui(position > 0, |ui| {
-                    if widgets::ghost_button(ui, "‹  Previous").on_hover_text("↑").clicked() {
-                        go = Some(-1);
-                    }
-                });
+                if picked {
+                    add = widgets::ghost_button(ui, "Add files…").on_hover_text("Or drop them here").clicked();
+                } else {
+                    ui.add_enabled_ui(position + 1 < headers.len(), |ui| {
+                        if widgets::ghost_button(ui, "Next  ›").on_hover_text("↓").clicked() {
+                            go = Some(1);
+                        }
+                    });
+                    ui.add_enabled_ui(position > 0, |ui| {
+                        if widgets::ghost_button(ui, "‹  Previous").on_hover_text("↑").clicked() {
+                            go = Some(-1);
+                        }
+                    });
+                }
                 ui.add_space(8.0);
                 widgets::checkbox(ui, &mut self.settings.scroll_together, "Scroll together").on_hover_text(
                     "Scrolling one preview scrolls the others by the same amount.\nIf they are out of step, untick \
@@ -465,11 +475,20 @@ impl App {
             });
         };
         ui.horizontal(|ui| {
-            back = widgets::ghost_button(ui, "‹  Back to the list").on_hover_text("Esc").clicked();
+            let label = if picked { "‹  Back" } else { "‹  Back to the list" };
+            back = widgets::ghost_button(ui, label).on_hover_text("Esc").clicked();
             ui.add_space(8.0);
-            let title = format!("Group {} of {}", number(position + 1), number(headers.len()));
+            let title = match (picked, files.len()) {
+                (true, 1) => "1 file so far".into(),
+                (true, n) => format!("{n} files to compare"),
+                (false, _) => format!("Group {} of {}", number(position + 1), number(headers.len())),
+            };
             ui.label(RichText::new(title).font(theme::semibold(16.0)));
-            if let Some((text, hint)) = &alike {
+            let badge = verdict.as_ref().filter(|v| v.2).map(|(text, hint, _)| (text, hint));
+            if let Some((text, hint, false)) = &verdict {
+                ui.label(RichText::new(text).size(13.0).color(theme::p().text_2)).on_hover_text(*hint);
+            }
+            if let Some((text, hint)) = alike.as_ref().map(|(text, hint)| (text, hint)).or(badge) {
                 ui.add_space(8.0);
                 let text = RichText::new(text).font(theme::semibold(18.0)).color(theme::p().app_bg);
                 let badge = Frame::new().fill(theme::p().accent).corner_radius(10.0);
@@ -490,7 +509,8 @@ impl App {
         let hint_height = 26.0;
         let area = ui.available_rect_before_wrap();
         let height = (area.height() - hint_height).max(200.0);
-        let n = files.len() as f32;
+        // A single chosen file has an empty place next to it.
+        let n = if picked { files.len().max(2) } else { files.len() } as f32;
         let mut actions = Vec::new();
         egui::ScrollArea::horizontal().id_salt("cards").max_height(height).auto_shrink(false).show(ui, |ui| {
             // In whole pixels, so that all cards are equally wide and rows of frames stay level.
@@ -507,6 +527,10 @@ impl App {
                     let mut card = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("card", i)));
                     self.card(&mut card, rect, &files, k, &mut actions);
                 }
+                if picked && files.len() == 1 {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height - 4.0), Sense::hover());
+                    add |= empty_place(ui, rect);
+                }
             });
         });
         self.scroll_to_selected = false;
@@ -519,8 +543,12 @@ impl App {
         if let Some((i, by)) = scrolled.max_by(|a, b| a.1.length().total_cmp(&b.1.length())) {
             scroll_by(&mut self.scrolls, &files, i, by, self.settings.scroll_together);
         }
-        let hint = "← →  choose a file     Space  tick     Enter  open     Page Up / Down  scroll its preview     \
-                    ↑ ↓  other groups     Esc  back";
+        let mut hint = "← →  choose a file     Space  tick     Enter  open     Page Up / Down  scroll its preview     \
+                        ↑ ↓  other groups     Esc  back"
+            .to_string();
+        if picked {
+            hint = hint.replace("↑ ↓  other groups     ", "");
+        }
         ui.add_space(4.0);
         ui.add(egui::Label::new(RichText::new(hint).size(12.0).color(theme::p().text_3)).truncate());
 
@@ -531,6 +559,7 @@ impl App {
                     self.selected = Some(i);
                     self.toggle_tick(i);
                 }
+                Action::TakeOut => self.take_out(i),
                 Action::Pages(first, end) => {
                     let r = self.results.as_ref().expect("only shown with results");
                     self.previews.want_pages(&ctx, i, &r.files[i], first..end);
@@ -544,6 +573,7 @@ impl App {
         if let Some(step) = go {
             self.step_group(step);
         }
+        self.choose_files |= add;
         if back {
             self.comparing = false;
             self.scroll_to_selected = true;
@@ -581,13 +611,12 @@ impl App {
 
         // Top: letter, what stands out (on a second line if needed), and the tick box.
         let y = inner.top() + 11.0;
-        let tick_rect = Rect::from_min_max(
-            Pos2::new(inner.right() - 82.0, inner.top()),
-            Pos2::new(inner.right(), inner.top() + 22.0),
-        );
+        let picked = self.picked.is_some();
+        let right = if picked { inner.right() - 30.0 } else { inner.right() };
+        let tick_rect = Rect::from_min_max(Pos2::new(right - 82.0, inner.top()), Pos2::new(right, inner.top() + 22.0));
         let mut pills = vec![(letter(k), c.accent, c.app_bg)];
         // In a group of two the top line says it all.
-        if self.tab == Tab::Photos
+        if matches!(self.tab, Tab::Photos | Tab::Picked)
             && k > 0
             && files.len() > 2
             && let Some(score) = self.memory.alike(&r.files[files[0]], file)
@@ -609,27 +638,42 @@ impl App {
             widgets::paint_pill(ui, pill, &text, bg, fg, false);
             x += w + 6.0;
         }
-        let boxed = Rect::from_center_size(Pos2::new(tick_rect.left() + 9.0, y), Vec2::splat(16.0));
-        let tick = ui.interact(tick_rect, id.with("tick"), Sense::click());
-        let protected = r.is_protected(i);
-        if protected {
-            tick.on_hover_text("In a folder marked \"Never remove from here\"");
-            paint_lock(ui, boxed.center());
-        } else {
-            let tick = tick.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Space");
-            if tick.clicked() {
-                actions.push((Action::Tick, i));
+        if picked {
+            let cross = Rect::from_center_size(Pos2::new(inner.right() - 8.0, y), Vec2::splat(22.0));
+            let hint = "Take out of the comparison. The file itself stays.";
+            let taken = ui.interact(cross, id.with("take out"), Sense::click());
+            let taken = taken.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint);
+            let color = if taken.hovered() { c.text } else { c.text_2 };
+            ui.painter().text(cross.center(), Align2::CENTER_CENTER, "×", FontId::proportional(16.0), color);
+            if taken.clicked() {
+                actions.push((Action::TakeOut, i));
             }
-            paint_tick(ui, boxed, ticked, tick_rect.contains(ui.ctx().pointer_hover_pos().unwrap_or_default()));
+        }
+        // Nothing to remove when there is nothing to keep.
+        if !(picked && files.len() == 1) {
+            let boxed = Rect::from_center_size(Pos2::new(tick_rect.left() + 9.0, y), Vec2::splat(16.0));
+            let tick = ui.interact(tick_rect, id.with("tick"), Sense::click());
+            let protected = r.is_protected(i);
+            if protected {
+                tick.on_hover_text("In a folder marked \"Never remove from here\"");
+                paint_lock(ui, boxed.center());
+            } else {
+                let tick = tick.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Space");
+                if tick.clicked() {
+                    actions.push((Action::Tick, i));
+                }
+                paint_tick(ui, boxed, ticked, tick_rect.contains(ui.ctx().pointer_hover_pos().unwrap_or_default()));
+            }
+            let p = ui.painter();
+            let label = match (protected, ticked) {
+                (true, _) => "Protected",
+                (false, true) => "To remove",
+                (false, false) => "Remove",
+            };
+            let color = if ticked { c.danger } else { c.text_2 };
+            p.text(Pos2::new(boxed.right() + 7.0, y), Align2::LEFT_CENTER, label, FontId::proportional(13.0), color);
         }
         let p = ui.painter();
-        let label = match (protected, ticked) {
-            (true, _) => "Protected",
-            (false, true) => "To remove",
-            (false, false) => "Remove",
-        };
-        let color = if ticked { c.danger } else { c.text_2 };
-        p.text(Pos2::new(boxed.right() + 7.0, y), Align2::LEFT_CENTER, label, FontId::proportional(13.0), color);
 
         // Preview
         // Videos have two more lines of details. The previews of a group are equally high.
@@ -770,6 +814,23 @@ impl App {
         best(&|i| self.previews.video(i).map(|v| v.seconds.round() as u64), "Longest", &mut out);
         out
     }
+}
+
+/// Next to a single chosen file. True when its button is clicked.
+fn empty_place(ui: &mut Ui, rect: Rect) -> bool {
+    let c = theme::p();
+    let r = rect.shrink(1.0);
+    let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+    ui.painter().extend(egui::Shape::dashed_line(&corners, Stroke::new(1.5, c.text_3), 6.0, 5.0));
+    let middle = Rect::from_center_size(rect.center(), Vec2::new(rect.width() - 32.0, 110.0));
+    let builder = egui::UiBuilder::new().max_rect(middle).layout(egui::Layout::top_down(egui::Align::Center));
+    ui.scope_builder(builder, |ui| {
+        ui.label(RichText::new("Drop the file to compare it with").font(theme::semibold(16.0)));
+        ui.label(RichText::new("You can drop several, from different folders.").color(c.text_2));
+        ui.add_space(8.0);
+        widgets::primary_button(ui, "Choose files…").clicked()
+    })
+    .inner
 }
 
 /// How far a preview is scrolled.
@@ -956,6 +1017,8 @@ fn show_tiles(
 enum Action {
     Select,
     Tick,
+    /// Out of the files chosen by hand.
+    TakeOut,
     /// These pages of its PDF are in view (from, up to but not including).
     Pages(usize, usize),
     Scrolled(Scrolled),
