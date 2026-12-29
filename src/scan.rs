@@ -140,6 +140,12 @@ pub fn list_files(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
+        progress(Progress {
+            stage: "Listing files",
+            done: out.files.len() as u64,
+            file: Some(dir.clone()),
+            ..Default::default()
+        });
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(e) => {
@@ -191,7 +197,7 @@ pub fn list_files(
                 });
             }
         }
-        progress(Progress { stage: "Listing files", done: out.files.len() as u64, total: 0, bytes: false });
+        progress(Progress { stage: "Listing files", done: out.files.len() as u64, ..Default::default() });
     }
     // A steady order, whatever order the disk returned.
     out.files.sort_by(|a, b| a.path.cmp(&b.path));

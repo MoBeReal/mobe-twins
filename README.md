@@ -1,6 +1,6 @@
 # MoBe Twins
 
-A Windows app that finds duplicate files in one or more folders: by exact content, by similar names, and by similar photos. Files only go to the Recycle Bin, and only after you tick them and confirm.
+A Windows app that finds duplicate files in one or more folders: by exact content, by similar names, and by similar photos and videos. Files only go to the Recycle Bin, and only after you tick them and confirm.
 
 ![Three similar photos compared side by side in MoBe Twins](docs/screenshot.png)
 
@@ -27,8 +27,9 @@ Get the latest `MoBeTwins-…-windows-x64.exe` from [Releases](https://github.co
 | **Exact copies** | Files with the same content, whatever their names |
 | **Similar names** | Names that look alike, ignoring marks such as `(1)`, `- Copy` and `Copy of`. Different numbers and dates count as different files, unless you turn off **Same numbers and dates** |
 | **Similar photos** | Resized, re-saved, converted, black-and-white or lightly edited copies. Off to start with. It doesn't find turned, mirrored or heavily cropped copies, and photos taken right after each other can match, so compare before removing |
+| **Similar videos** | Copies that were made smaller, compressed or saved in another format, and copies that lack some of their end. Off to start with. It doesn't find turned, mirrored or cropped copies, or most copies that start later. The sound isn't compared, and recordings of the same place by a fixed camera can match, so compare before removing |
 
-Sliders set how alike names and photos must be. Empty files are ignored, and so are OneDrive files that are online only, so nothing gets downloaded.
+Sliders set how alike names, photos and videos must be. Empty files are ignored, and so are OneDrive files that are online only, so nothing gets downloaded.
 
 ## What keeps your files safe
 
@@ -60,7 +61,7 @@ Once a day, the app asks GitHub for a newer version and shows a button when ther
 
 ## Your data
 
-Settings and photo fingerprints are in `%APPDATA%\MoBe Twins\data`. Nothing about your files is sent anywhere.
+Settings and the fingerprints of photos and videos are in `%APPDATA%\MoBe Twins\data`. Nothing about your files is sent anywhere.
 
 ## Build
 

@@ -16,12 +16,25 @@ pub enum Tab {
     Exact,
     Names,
     Photos,
+    Videos,
     /// Files chosen by hand (see pick.rs). It has one group and only the Compare view.
     Picked,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 3] = [Tab::Exact, Tab::Names, Tab::Photos];
+    pub const ALL: [Tab; 4] = [Tab::Exact, Tab::Names, Tab::Photos, Tab::Videos];
+    /// Where files are compared by how they look.
+    pub const LOOKS: [Tab; 2] = [Tab::Photos, Tab::Videos];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Exact => "Exact copies",
+            Tab::Names => "Similar names",
+            Tab::Photos => "Similar photos",
+            Tab::Videos => "Similar videos",
+            Tab::Picked => "Compared files",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -65,6 +78,17 @@ impl Row {
     }
 }
 
+/// Files that look alike: photos or videos.
+#[derive(Default)]
+pub struct Look {
+    pub groups: Vec<SimilarGroup>,
+    /// How alike they had to be, in percent; `None` if they weren't compared.
+    pub with: Option<u32>,
+    cut_short: bool,
+    /// What was left out.
+    notes: Vec<String>,
+}
+
 pub struct Results {
     /// The scanned folders, as they were chosen.
     pub roots: Vec<PathBuf>,
@@ -82,14 +106,10 @@ pub struct Results {
     /// The settings `names` was made with; `None` if names weren't compared.
     pub names_with: Option<NameOptions>,
     names_cut_short: bool,
-    pub photos: Vec<SimilarGroup>,
+    photos: Look,
+    videos: Look,
     /// The files chosen by hand, if any, as one group.
     picked: Vec<SimilarGroup>,
-    /// How alike photos had to be, in percent; `None` if they weren't compared.
-    pub photos_with: Option<u32>,
-    photos_cut_short: bool,
-    /// What was left out when photos were compared.
-    photo_notes: Vec<String>,
     /// Things worth knowing about the scan.
     pub notes: Vec<String>,
     /// Files and folders that couldn't be read or moved.
@@ -118,11 +138,9 @@ impl Results {
             names: Vec::new(),
             names_with: None,
             names_cut_short: false,
-            photos: Vec::new(),
+            photos: Look::default(),
+            videos: Look::default(),
             picked: Vec::new(),
-            photos_with: None,
-            photos_cut_short: false,
-            photo_notes: Vec::new(),
             notes: Vec::new(),
             problems,
             skipped: (0, 0),
@@ -156,18 +174,26 @@ impl Results {
         self.names_with = Some(options);
     }
 
-    pub fn set_photos(&mut self, found: PhotoResult, percent: u32) {
-        self.photos = found.groups;
-        self.photos_cut_short = found.cut_short;
-        self.photos_with = Some(percent);
-        self.photo_notes = found.problems;
+    /// Sets what was found for the tab with photos or the one with videos.
+    pub fn set_look(&mut self, tab: Tab, found: LookResult, percent: u32) {
+        let mut notes = found.problems;
         if found.online_only > 0 {
-            let photos = count(found.online_only, "photo");
-            self.photo_notes.insert(
-                0,
-                format!("{photos} kept online only (OneDrive) not compared by look, so nothing gets downloaded."),
-            );
+            let files = count(found.online_only, if tab == Tab::Videos { "video" } else { "photo" });
+            let text = "kept online only (OneDrive) not compared by look, so nothing gets downloaded.";
+            notes.insert(0, format!("{files} {text}"));
         }
+        let look = if tab == Tab::Videos { &mut self.videos } else { &mut self.photos };
+        *look = Look { groups: found.groups, with: Some(percent), cut_short: found.cut_short, notes };
+    }
+
+    /// What was found for the tab with photos or the one with videos.
+    pub fn look(&self, tab: Tab) -> &Look {
+        if tab == Tab::Videos { &self.videos } else { &self.photos }
+    }
+
+    /// The groups of all tabs where files are only similar.
+    fn all_similar(&self) -> impl Iterator<Item = &SimilarGroup> {
+        self.names.iter().chain(&self.photos.groups).chain(&self.videos.groups)
     }
 
     /// Turns "Never remove from here" on or off for a folder.
@@ -222,7 +248,7 @@ impl Results {
 
     /// Everything that was left out, or not moved.
     pub fn all_notes(&self) -> impl Iterator<Item = &String> {
-        self.notes.iter().chain(&self.photo_notes).chain(&self.problems)
+        self.notes.iter().chain(&self.photos.notes).chain(&self.videos.notes).chain(&self.problems)
     }
 
     /// The groups of a tab where files are only similar.
@@ -230,7 +256,7 @@ impl Results {
         match tab {
             Tab::Exact => &[],
             Tab::Names => &self.names,
-            Tab::Photos => &self.photos,
+            Tab::Photos | Tab::Videos => &self.look(tab).groups,
             Tab::Picked => &self.picked,
         }
     }
@@ -260,16 +286,16 @@ impl Results {
         for g in &mut self.exact {
             g.files.retain(|i| !removed.contains(i));
         }
-        for g in self.names.iter_mut().chain(&mut self.photos).chain(&mut self.picked) {
-            g.files.retain(|i| !removed.contains(i));
+        for groups in [&mut self.names, &mut self.photos.groups, &mut self.videos.groups] {
+            groups.iter_mut().for_each(|g| g.files.retain(|i| !removed.contains(i)));
+            groups.retain(|g| g.files.len() > 1);
         }
+        self.picked.iter_mut().for_each(|g| g.files.retain(|i| !removed.contains(i)));
         self.exact.retain(|g| g.files.len() > 1);
-        self.names.retain(|g| g.files.len() > 1);
-        self.photos.retain(|g| g.files.len() > 1);
         self.picked.retain(|g| !g.files.is_empty());
         self.index_exact();
-        // Leave them out when names or photos are compared again. Positions must not change, so
-        // they stay in the file list with an empty name.
+        // Leave them out when the files are compared again. Positions must not change, so they
+        // stay in the file list with an empty name.
         let mut files = (*self.files).clone();
         for &i in removed {
             self.total_size -= files[i].size;
@@ -315,26 +341,20 @@ impl Results {
             // Chosen and judged by the person, so one of them all is enough.
             return self.picked.iter().map(|g| g.files.clone()).collect();
         }
-        let similar = self.names.iter().chain(&self.photos).map(|g| &g.files);
+        let similar = self.all_similar().map(|g| &g.files);
         let similar = similar.filter(|g| g.iter().any(|i| !self.exact_of.contains_key(i)));
         self.exact.iter().map(|g| &g.files).chain(similar).cloned().collect()
     }
 
     /// Every file that is in some group.
     pub fn grouped_files(&self) -> HashSet<usize> {
-        self.exact
-            .iter()
-            .map(|g| &g.files)
-            .chain(self.names.iter().chain(&self.photos).map(|g| &g.files))
-            .flatten()
-            .copied()
-            .collect()
+        self.exact.iter().map(|g| &g.files).chain(self.all_similar().map(|g| &g.files)).flatten().copied().collect()
     }
 
     pub(super) fn group(&self, tab: Tab, g: usize) -> &[usize] {
         match tab {
             Tab::Exact => &self.exact[g].files,
-            Tab::Names | Tab::Photos | Tab::Picked => &self.similar(tab)[g].files,
+            Tab::Names | Tab::Photos | Tab::Videos | Tab::Picked => &self.similar(tab)[g].files,
         }
     }
 
@@ -488,12 +508,14 @@ impl App {
         let only_protected = r.visible(self.tab, hide, false).len() - r.visible(self.tab, hide, true).len();
         let mut tab = self.tab;
         let mut changed = false;
-        ui.horizontal(|ui| {
-            tab_button(ui, &mut tab, Tab::Exact, "Exact copies", shown(Tab::Exact));
-            tab_button(ui, &mut tab, Tab::Names, "Similar names", shown(Tab::Names));
-            if r.photos_with.is_some() || self.settings.photos || tab == Tab::Photos {
-                tab_button(ui, &mut tab, Tab::Photos, "Similar photos", shown(Tab::Photos));
-            }
+        let on = |t: Tab| {
+            !Tab::LOOKS.contains(&t)
+                || t == self.tab
+                || r.look(t).with.is_some()
+                || self.settings.look_percent(t).is_some()
+        };
+        let tabs: Vec<Tab> = Tab::ALL.into_iter().filter(|t| on(*t)).collect();
+        let mut controls = |ui: &mut Ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let mut sorts = vec![Sort::Largest, Sort::MostFiles, Sort::Name];
                 if self.tab != Tab::Exact {
@@ -511,7 +533,20 @@ impl App {
                 changed |= filter.changed();
                 self.filter_focused = filter.has_focus();
             });
+        };
+        // With all tabs in a narrow window, the filter gets a line of its own.
+        let narrow = tabs.len() == Tab::ALL.len() && ui.available_width() < 860.0;
+        ui.horizontal(|ui| {
+            for t in tabs {
+                tab_button(ui, &mut tab, t, t.label(), shown(t));
+            }
+            if !narrow {
+                controls(ui);
+            }
         });
+        if narrow {
+            ui.horizontal(|ui| controls(ui));
+        }
         ui.add_space(2.0);
         let mut keep = None;
         ui.horizontal(|ui| {
@@ -538,12 +573,13 @@ impl App {
                         }
                     });
                 }
-                Tab::Names | Tab::Photos if r.groups(self.tab) > 0 => {
+                Tab::Names | Tab::Photos | Tab::Videos if r.groups(self.tab) > 0 => {
                     changed |=
                         widgets::checkbox(ui, &mut self.settings.hide_exact_in_names, "Hide groups of exact copies")
                             .on_hover_text("They are already on the Exact copies tab.")
                             .changed();
-                    if if self.tab == Tab::Names { r.names_cut_short } else { r.photos_cut_short } {
+                    let cut_short = if self.tab == Tab::Names { r.names_cut_short } else { r.look(self.tab).cut_short };
+                    if cut_short {
                         let text = "Too many files look alike to compare them all. Ask for a closer match.";
                         ui.label(RichText::new(text).size(12.5).color(theme::p().warning));
                     }
@@ -609,15 +645,21 @@ impl App {
                 }
                 Tab::Names if r.names_with.is_none() => "Tick \"Similar names\" on the left.",
                 Tab::Exact => "No exact copies found.",
-                Tab::Photos if r.photos_with.is_none() && self.job.is_some() => "Looking at the photos…",
-                Tab::Photos if r.photos_with.is_none() => "Tick \"Similar photos\" on the left.",
+                Tab::Photos if r.photos.with.is_none() && self.job.is_some() => "Looking at the photos…",
+                Tab::Photos if r.photos.with.is_none() => "Tick \"Similar photos\" on the left.",
+                Tab::Videos if r.videos.with.is_none() && self.job.is_some() => "Looking at the videos…",
+                Tab::Videos if r.videos.with.is_none() => "Tick \"Similar videos\" on the left.",
                 Tab::Names if !r.names.is_empty() => {
                     "All files with similar names are exact copies. See the Exact copies tab."
                 }
-                Tab::Photos if !r.photos.is_empty() => {
+                Tab::Photos if !r.photos.groups.is_empty() => {
                     "All photos that look alike are exact copies. See the Exact copies tab."
                 }
                 Tab::Photos => "No similar photos found.",
+                Tab::Videos if !r.videos.groups.is_empty() => {
+                    "All videos that look alike are exact copies. See the Exact copies tab."
+                }
+                Tab::Videos => "No similar videos found.",
                 Tab::Names => "No similar names found.",
                 Tab::Picked => "", // never shown as a list
             };
@@ -686,7 +728,7 @@ impl App {
                 ));
                 format!("{} each, extra copies take {}", size(largest), size(r.extra_copies(&r.exact[group])))
             }
-            Tab::Names | Tab::Photos | Tab::Picked => {
+            Tab::Names | Tab::Photos | Tab::Videos | Tab::Picked => {
                 let g = &r.similar(self.tab)[group];
                 let name = |i: usize| r.files[i].name.to_lowercase();
                 let same = files.iter().all(|&i| name(i) == name(files[0]));
@@ -719,7 +761,7 @@ impl App {
         // For copies, the shortest name is usually the one without "(1)" or "Copy".
         let main = files.iter().min_by_key(|&&i| match self.tab {
             Tab::Exact => r.files[i].name.len(),
-            Tab::Names | Tab::Photos | Tab::Picked => r.files[i].path.as_os_str().len(),
+            Tab::Names | Tab::Photos | Tab::Videos | Tab::Picked => r.files[i].path.as_os_str().len(),
         });
         let title = main.map_or("", |&i| r.files[i].name.as_str());
         let title =
@@ -933,6 +975,19 @@ mod tests {
     }
 
     #[test]
+    fn similar_videos_count_like_the_other_groups() {
+        let mut r = results(&["a.mp4", "a small.mp4", "b.mp4", "b.avi"]);
+        let groups = vec![vec![0, 1], vec![2, 3]].into_iter().map(|files| SimilarGroup { files, score: 0.9 }).collect();
+        r.set_look(Tab::Videos, LookResult { groups, online_only: 2, ..Default::default() }, 60);
+        assert_eq!((r.groups(Tab::Videos), r.groups(Tab::Photos)), (2, 0));
+        assert_eq!((r.look(Tab::Videos).with, r.look(Tab::Photos).with), (Some(60), None));
+        assert!(r.all_notes().next().unwrap().starts_with("2 videos kept online only"));
+        assert_eq!(r.protected_groups(), [vec![0, 1], vec![2, 3]], "one of each has to stay");
+        r.forget(&HashSet::from([1]));
+        assert_eq!((r.groups(Tab::Videos), r.grouped_files()), (1, HashSet::from([2, 3])));
+    }
+
+    #[test]
     fn with_several_folders_each_file_says_which_one() {
         let mut r = results(&["Downloads/a.txt", "Archive/2020/a.txt", "x/Archive/b.txt"]);
         r.roots = vec!["/root/Downloads".into(), "/root/Archive".into()];
@@ -1072,7 +1127,7 @@ mod tests {
         let similar = (60..63).map(|g| SimilarGroup { files: vec![2 * g, 2 * g + 1], score: 0.9 }).collect();
         r.set_names(NameResult { groups: similar, cut_short: false }, app.settings.name_options());
         let photos = (0..2).map(|g| SimilarGroup { files: vec![120 + g, 40 + g, 50 + g], score: 0.9 }).collect();
-        r.set_photos(PhotoResult { groups: photos, ..Default::default() }, 80);
+        r.set_look(Tab::Photos, LookResult { groups: photos, ..Default::default() }, 80);
         app.results = Some(r);
         (app, ctx)
     }

@@ -234,9 +234,11 @@ impl App {
         picked.check = Some(Check { cancel: cancel.clone(), done });
         let (memory, ctx) = (self.memory.clone(), ctx.clone());
         std::thread::spawn(move || {
-            // Reads the photos, so that `memory` knows how alike they are.
-            photos::find(&files, 1.0, &memory, &cancel, &|_| {});
-            ctx.request_repaint();
+            // Reads the photos and videos, so that `memory` knows how alike they are.
+            for tab in Tab::LOOKS {
+                memory.find(tab, &files, 100, &cancel, &|_| {});
+                ctx.request_repaint();
+            }
             let mut found = content::find(&files, &cancel, &|_| {});
             for g in &mut found.groups {
                 g.files.iter_mut().for_each(|i| *i = ids[*i]);
@@ -288,11 +290,10 @@ impl App {
         if let Some(alike) = alike {
             let least = if files.len() > 2 { "At least " } else { "" };
             let score = alike.into_iter().fold(1.0, f64::min);
-            let hint = "How alike the photos look. Unrelated photos are near 0%.";
-            return Some((format!("{least}{} alike", export::percent(score)), hint, true));
+            return Some((format!("{least}{} alike", export::percent(score)), compare::LOOK_HINT, true));
         }
         let (text, hint) = if picked.check.is_some() {
-            ("Comparing contents…", "Looking for exact copies among these files.")
+            ("Comparing…", "Looking for exact copies among these files, and at how alike photos and videos look.")
         } else if !r.exact.is_empty() {
             ("Some are exact copies", "The files with the same content say so.")
         } else if picked.unsure {
@@ -659,7 +660,14 @@ mod tests {
         assert_eq!((r.exact.len(), r.protected_groups()), (1, vec![vec![0, 1, 2]]));
 
         // While files are being moved, nothing changes under them.
-        let job = Job { kind: JobKind::Remove, id: 0, cancel: Default::default(), progress: Default::default() };
+        let job = Job {
+            kind: JobKind::Remove,
+            id: 0,
+            cancel: Default::default(),
+            progress: Default::default(),
+            steps: Default::default(),
+            started: Instant::now(),
+        };
         t.app.job = Some(job);
         t.frame(Some(egui::Key::Escape));
         t.app.take_out(1);
@@ -681,6 +689,25 @@ mod tests {
         assert_eq!(t.verdict(), "100% alike");
         // An empty page says nothing.
         t.add(&["empty.png"]);
+        t.checked();
+        assert_eq!(t.verdict(), "No exact copies");
+    }
+
+    #[test]
+    fn videos_say_how_alike_they_are() {
+        let mut t = Test::new(&[("notes.txt", "x")]);
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/test");
+        if crate::video::Video::open(&assets.join("scene.mp4")).is_none_or(|v| !v.info().frames) {
+            eprintln!("Neither Windows nor ffmpeg can read videos here, so it wasn't tested");
+            return;
+        }
+        t.app.dropped(&t.ctx, vec![assets.join("scene.mp4"), assets.join("scene small.mp4")]);
+        t.checked();
+        assert!(t.verdict().ends_with("% alike"), "{}", t.verdict());
+        let r = t.app.results.as_ref().unwrap();
+        assert!(t.app.memory.alike(&r.files[0], &r.files[1]).unwrap() > 0.8);
+        // Nothing to say about a video and a text.
+        t.add(&["notes.txt"]);
         t.checked();
         assert_eq!(t.verdict(), "No exact copies");
     }

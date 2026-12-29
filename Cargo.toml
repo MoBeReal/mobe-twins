@@ -1,9 +1,9 @@
 [package]
 name = "mobe-twins"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 rust-version = "1.95"
-description = "Finds duplicate files in one or more folders, by exact content, similar names and similar photos."
+description = "Finds duplicate files in one or more folders, by exact content, similar names, similar photos and similar videos."
 repository = "https://github.com/MoBeReal/mobe-twins"
 license = "MIT"
 
@@ -56,7 +56,7 @@ eframe = { version = "0.38.1", default-features = false, features = ["x11", "way
 # The system tray icon is Windows-only (closing the window hides it there).
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.28"
-# Thumbnails from Explorer and frames of videos for the Compare view.
+# Thumbnails from Explorer and frames of videos.
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

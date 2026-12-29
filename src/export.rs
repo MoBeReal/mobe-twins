@@ -8,8 +8,8 @@ use crate::names::SimilarGroup;
 use crate::scan::FileEntry;
 
 /// `;` where the decimal sign is a comma would suit French Excel, but `sep=,` on the
-/// first line makes Excel read commas everywhere.
-pub fn csv(files: &[FileEntry], exact: &[ExactGroup], names: &[SimilarGroup], photos: &[SimilarGroup]) -> String {
+/// first line makes Excel read commas everywhere. `similar` has the name of each other method.
+pub fn csv(files: &[FileEntry], exact: &[ExactGroup], similar: &[(&str, Vec<SimilarGroup>)]) -> String {
     let mut out =
         String::from("\u{feff}sep=,\r\nMethod,Group,Match,File name,Folder,Size (bytes),Modified,BLAKE3 hash\r\n");
     let mut row = |method: &str, group: usize, score: &str, i: usize, hash: &str| {
@@ -30,7 +30,7 @@ pub fn csv(files: &[FileEntry], exact: &[ExactGroup], names: &[SimilarGroup], ph
             row("Exact copies", n + 1, "100%", i, hash.as_str());
         }
     }
-    for (method, groups) in [("Similar names", names), ("Similar photos", photos)] {
+    for (method, groups) in similar {
         for (n, g) in groups.iter().enumerate() {
             for &i in &g.files {
                 row(method, n + 1, &percent(g.score), i, "");
@@ -70,7 +70,7 @@ mod tests {
         };
         let files = [file("/x/a, \"b\".txt"), file("/x/été.txt")];
         let exact = [ExactGroup { files: vec![0, 1], size: 5, hash: blake3::hash(b"hello") }];
-        let text = csv(&files, &exact, &[SimilarGroup { files: vec![0, 1], score: 0.999 }], &[]);
+        let text = csv(&files, &exact, &[("Similar names", vec![SimilarGroup { files: vec![0, 1], score: 0.999 }])]);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 6);
         assert!(lines[2].starts_with("Exact copies,1,100%,\"a, \"\"b\"\".txt\",\"/x\",5,,ea8f"));
