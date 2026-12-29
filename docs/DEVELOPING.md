@@ -109,6 +109,7 @@ the PATH), those are used.
   `src/app/compare.rs` the Compare view and the keyboard shortcuts.
 * `src/app/pick.rs` compares files that were dropped or chosen, without a scan. It sets the scan's
   results aside (`swap_scan`) and shows the files as one group in the Compare view.
+* `src/app/progress.rs` shows how far a scan is. The time left goes by the speed of the last minute.
 * `src/preview.rs` makes the previews and `src/documents.rs` reads documents for
   them. `src/video.rs` reads videos; its tests use `clip.mp4` and `turned.mp4` in
   `assets/test`. The tests of `src/clips.rs` use the other clips there, which ffmpeg drew.

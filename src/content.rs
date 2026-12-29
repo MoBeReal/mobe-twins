@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -75,10 +75,20 @@ pub fn find(files: &[FileEntry], cancel: &AtomicBool, progress: ReportProgress) 
                     return None;
                 }
                 let f = &files[i];
+                let report = |done| {
+                    let file = Some(f.path.clone());
+                    progress(Progress {
+                        stage: "Comparing files of the same size",
+                        done,
+                        total,
+                        file,
+                        ..Default::default()
+                    });
+                };
+                report(done.load(Ordering::Relaxed));
                 let hash =
                     if f.size <= 2 * SAMPLE { hash_file(f, cancel, &|_| {}) } else { hash_ends(&f.path, f.size) };
-                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                progress(Progress { stage: "Comparing files of the same size", done: n, total, bytes: false });
+                report(done.fetch_add(1, Ordering::Relaxed) + 1);
                 keep_or_note(i, f, hash, &problems)
             })
             .collect()
@@ -92,15 +102,16 @@ pub fn find(files: &[FileEntry], cancel: &AtomicBool, progress: ReportProgress) 
     big.sort_unstable();
     let total: u64 = big.iter().map(|&i| files[i].size).sum();
     let read = AtomicU64::new(0);
-    let on_read = |n: u64| {
+    let report = |n: u64, file: Option<PathBuf>| {
         let done = read.fetch_add(n, Ordering::Relaxed) + n;
-        progress(Progress { stage: "Checking contents", done, total, bytes: true });
+        progress(Progress { stage: "Checking contents", done, total, bytes: true, file, remembered: 0 });
     };
     let full = |&i: &usize| {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        keep_or_note(i, &files[i], hash_file(&files[i], cancel, &on_read), &problems)
+        report(0, Some(files[i].path.clone()));
+        keep_or_note(i, &files[i], hash_file(&files[i], cancel, &|n| report(n, None)), &problems)
     };
     let (one_by_one, together): (Vec<usize>, Vec<usize>) = big.into_iter().partition(|&i| files[i].size > BIG);
     let mut hashes: Vec<(usize, Hash)> = pool().install(|| together.par_iter().filter_map(full).collect());

@@ -7,6 +7,7 @@ the app shows when it offers an update.
 
 - **Similar videos:** scans can find videos that look alike, such as copies that were made smaller, compressed or saved in another format, and say how alike they are. Tick **Similar videos** on the left to turn it on. The first scan takes longer, because every video has to be read once.
 - Videos you drop on the window to compare also say how alike they look.
+- **More detailed progress:** a scan shows its steps, what each one found, how much is done, about how long the step still takes and the file being read.
 
 ## 0.13.0
 

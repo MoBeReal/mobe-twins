@@ -660,7 +660,14 @@ mod tests {
         assert_eq!((r.exact.len(), r.protected_groups()), (1, vec![vec![0, 1, 2]]));
 
         // While files are being moved, nothing changes under them.
-        let job = Job { kind: JobKind::Remove, id: 0, cancel: Default::default(), progress: Default::default() };
+        let job = Job {
+            kind: JobKind::Remove,
+            id: 0,
+            cancel: Default::default(),
+            progress: Default::default(),
+            steps: Default::default(),
+            started: Instant::now(),
+        };
         t.app.job = Some(job);
         t.frame(Some(egui::Key::Escape));
         t.app.take_out(1);

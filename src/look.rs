@@ -68,7 +68,12 @@ pub(crate) fn find<P: Fingerprint>(
     });
 
     let done = AtomicUsize::new(0);
-    let total = chosen.len() as u64;
+    // Those that were read before take no time, so they aren't counted.
+    let total = chosen.iter().filter(|&&i| !memory.knows(&files[i])).count() as u64;
+    let remembered = chosen.len() as u64 - total;
+    let report = |done: usize, file: Option<PathBuf>| {
+        progress(Progress { stage: reading.stage, done: done as u64, total, bytes: false, file, remembered });
+    };
     let problems = Mutex::new(Vec::new());
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(reading.threads)
@@ -83,13 +88,17 @@ pub(crate) fn find<P: Fingerprint>(
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
+                let mut was_read = false;
                 let print = memory.get(&files[i], || {
+                    was_read = true;
+                    report(done.load(Ordering::Relaxed), Some(files[i].path.clone()));
                     // A damaged file must not end the scan.
                     let read = std::panic::AssertUnwindSafe(|| (reading.read)(&files[i].path));
                     std::panic::catch_unwind(read).ok().flatten()
                 });
-                let done = done.fetch_add(1, Ordering::Relaxed) as u64 + 1;
-                progress(Progress { stage: reading.stage, done, total, bytes: false });
+                if was_read {
+                    report(done.fetch_add(1, Ordering::Relaxed) + 1, None);
+                }
                 // When it was stopped halfway, there is nothing wrong with the file.
                 if print.is_none() && !cancel.load(Ordering::Relaxed) {
                     let text = format!("{}: {}, so it wasn't compared", files[i].path.display(), reading.problem);
@@ -168,13 +177,22 @@ impl<P: Fingerprint> Memory<P> {
         Self { path, known: Mutex::new(known), changed: AtomicBool::new(false), saved: Mutex::new(Instant::now()) }
     }
 
-    pub(crate) fn get(&self, file: &FileEntry, read: impl FnOnce() -> Option<P>) -> Option<P> {
+    /// What a file is known by.
+    fn key(file: &FileEntry) -> [u8; 16] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(file.path.as_os_str().as_encoded_bytes());
         hasher.update(&file.size.to_le_bytes());
         let modified = file.modified.and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok());
         hasher.update(&modified.map_or(0, |d| d.as_nanos()).to_le_bytes());
-        let key: [u8; 16] = hasher.finalize().as_bytes()[..16].try_into().unwrap();
+        hasher.finalize().as_bytes()[..16].try_into().unwrap()
+    }
+
+    fn knows(&self, file: &FileEntry) -> bool {
+        self.known.lock().unwrap().contains_key(&Self::key(file))
+    }
+
+    pub(crate) fn get(&self, file: &FileEntry, read: impl FnOnce() -> Option<P>) -> Option<P> {
+        let key = Self::key(file);
         if let Some(print) = self.known.lock().unwrap().get(&key) {
             return Some(print.clone());
         }

@@ -44,4 +44,8 @@ pub struct Progress {
     pub total: u64,
     /// `done` and `total` are bytes rather than files.
     pub bytes: bool,
+    /// The file or folder that is being read. `None` if it's still the last one, or none.
+    pub file: Option<std::path::PathBuf>,
+    /// Files that don't have to be read, because they were read in an earlier scan.
+    pub remembered: u64,
 }

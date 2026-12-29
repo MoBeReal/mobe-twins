@@ -152,7 +152,7 @@ pub fn find(
     let pairs_found = AtomicUsize::new(0);
     let step = |n: usize| {
         let done = (done.fetch_add(n, Ordering::Relaxed) + n) as u64;
-        progress(Progress { stage: "Comparing names", done, total, bytes: false });
+        progress(Progress { stage: "Comparing names", done, total, ..Default::default() });
     };
 
     let mut groups: Vec<SimilarGroup> = blocks

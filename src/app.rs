@@ -4,6 +4,7 @@
 
 mod compare;
 mod pick;
+mod progress;
 mod results;
 mod skip_ui;
 mod update_ui;
@@ -28,6 +29,7 @@ use crate::scan::{self, FileEntry, ScanOptions};
 use crate::single_instance::{self, Listener, Request};
 use crate::theme::{self, ThemeChoice};
 use crate::{APP_NAME, ICON_PNG, Progress, decode_png, export, widgets};
+use progress::{Steps, Tracker};
 use results::{Results, Row, Sort, Tab};
 
 /// A folder to scan.
@@ -204,7 +206,10 @@ struct Job {
     kind: JobKind,
     id: u64,
     cancel: Arc<AtomicBool>,
-    progress: Arc<Mutex<Progress>>,
+    progress: Arc<Mutex<Tracker>>,
+    /// Only a scan has steps.
+    steps: Arc<Mutex<Steps>>,
+    started: Instant,
 }
 
 pub struct App {
@@ -351,13 +356,15 @@ impl App {
             kind,
             id: self.next_id,
             cancel: Arc::new(AtomicBool::new(false)),
-            progress: Arc::new(Mutex::new(Progress::default())),
+            progress: Default::default(),
+            steps: Default::default(),
+            started: Instant::now(),
         };
         let (id, cancel, progress) = (job.id, job.cancel.clone(), job.progress.clone());
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         self.job = Some(job);
         std::thread::spawn(move || {
-            let outcome = work(&cancel, &|p| *progress.lock().unwrap() = p);
+            let outcome = work(&cancel, &|p| progress.lock().unwrap().update(p, Instant::now()));
             let _ = tx.send((id, outcome));
             ctx.request_repaint();
         });
@@ -496,7 +503,14 @@ impl App {
         let folders = self.folders.iter().map(|f| f.path.clone()).collect();
         let settings = self.settings.clone();
         let memory = self.memory.clone();
-        self.start(ctx, JobKind::Scan, move |cancel, progress| run_scan(folders, &settings, &memory, cancel, progress));
+        let steps = Arc::new(Mutex::new(Steps::of_scan(&settings)));
+        let shown = steps.clone();
+        self.start(ctx, JobKind::Scan, move |cancel, progress| {
+            run_scan(folders, &settings, &memory, &steps, cancel, progress)
+        });
+        if let Some(job) = &mut self.job {
+            job.steps = shown;
+        }
     }
 
     /// Back to the start: no results, and only the protected folders on the list. Nothing on
@@ -570,7 +584,7 @@ impl App {
                 protected_files.contains(&i) || protected_folders.iter().any(|p| scan::is_inside(&real, p))
             };
             let mut removal = remove::remove(&files, &groups, &ticked, protected, remove::to_recycle_bin, |n| {
-                progress(Progress { stage: "Moving to the Recycle Bin", done: n as u64, total, bytes: false });
+                progress(Progress { stage: "Moving to the Recycle Bin", done: n as u64, total, ..Default::default() });
             });
             if empty_folders {
                 remove::remove_empty_folders(&roots, &files, &mut removal, remove::to_recycle_bin);
@@ -1026,62 +1040,49 @@ impl App {
         let fill = if hovering { theme::p().accent_bg } else { Color32::TRANSPARENT };
         ui.painter().rect(rect, CornerRadius::same(16), fill, Stroke::new(1.5, color), egui::StrokeKind::Inside);
 
+        if let Some(job) = &self.job {
+            let size = Vec2::new((rect.width() - 48.0).min(480.0), job.view_height());
+            let middle = egui::Rect::from_center_size(rect.center(), size);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(middle), |ui| job.view(ui));
+            return;
+        }
         let middle = egui::Rect::from_center_size(rect.center(), Vec2::new(rect.width().min(460.0), 250.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(middle), |ui| {
             ui.vertical_centered(|ui| {
                 ui.add(egui::Image::new(&self.icon).fit_to_exact_size(Vec2::splat(96.0)));
                 ui.add_space(10.0);
                 let weak = |text: &str| RichText::new(text).color(theme::p().text_2);
-                match &self.job {
-                    Some(job) => {
-                        let p = job.progress.lock().unwrap().clone();
-                        let stage = if p.stage.is_empty() { "Starting" } else { p.stage };
-                        ui.label(RichText::new(format!("{stage}…")).font(theme::semibold(18.0)));
-                        let (part, text) = describe(&p);
-                        match part {
-                            Some(part) => {
-                                ui.add(egui::ProgressBar::new(part).desired_width(320.0).fill(theme::p().accent));
-                            }
-                            None => {
-                                ui.spinner();
-                            }
-                        }
-                        ui.label(weak(&text));
+                let title = if self.folders.iter().any(|f| !f.protected) {
+                    "Drop more folders here, or click Scan"
+                } else {
+                    "Drop a folder to scan it, or files to compare them"
+                };
+                let text = "Nothing is changed or removed by a scan or a comparison.";
+                let (title, text) = hint.unwrap_or((title.into(), text));
+                ui.label(RichText::new(title).font(theme::semibold(18.0)));
+                ui.label(weak(text));
+                ui.add_space(8.0);
+                let folder = if self.folders.is_empty() { "Choose folder…" } else { "Add folder…" };
+                let files = "Compare files…";
+                // Both buttons in the middle. They are this much wider than their text.
+                let text = |text: &str, font| widgets::text_galley(ui, text, font, Color32::WHITE).size().x;
+                let width = text(folder, theme::semibold(14.0))
+                    + 28.0
+                    + text(files, egui::FontId::proportional(14.0))
+                    + 24.0
+                    + ui.spacing().item_spacing.x;
+                ui.horizontal(|ui| {
+                    ui.add_space((ui.available_width() - width) / 2.0);
+                    if widgets::primary_button(ui, folder).clicked() {
+                        self.choose_folders(&ctx, frame);
                     }
-                    None => {
-                        let title = if self.folders.iter().any(|f| !f.protected) {
-                            "Drop more folders here, or click Scan"
-                        } else {
-                            "Drop a folder to scan it, or files to compare them"
-                        };
-                        let text = "Nothing is changed or removed by a scan or a comparison.";
-                        let (title, text) = hint.unwrap_or((title.into(), text));
-                        ui.label(RichText::new(title).font(theme::semibold(18.0)));
-                        ui.label(weak(text));
-                        ui.add_space(8.0);
-                        let folder = if self.folders.is_empty() { "Choose folder…" } else { "Add folder…" };
-                        let files = "Compare files…";
-                        // Both buttons in the middle. They are this much wider than their text.
-                        let text = |text: &str, font| widgets::text_galley(ui, text, font, Color32::WHITE).size().x;
-                        let width = text(folder, theme::semibold(14.0))
-                            + 28.0
-                            + text(files, egui::FontId::proportional(14.0))
-                            + 24.0
-                            + ui.spacing().item_spacing.x;
-                        ui.horizontal(|ui| {
-                            ui.add_space((ui.available_width() - width) / 2.0);
-                            if widgets::primary_button(ui, folder).clicked() {
-                                self.choose_folders(&ctx, frame);
-                            }
-                            if widgets::ghost_button(ui, files).clicked() {
-                                self.choose_files = true;
-                            }
-                        });
-                        if let Some(message) = &self.message {
-                            ui.add_space(8.0);
-                            ui.label(weak(message));
-                        }
+                    if widgets::ghost_button(ui, files).clicked() {
+                        self.choose_files = true;
                     }
+                });
+                if let Some(message) = &self.message {
+                    ui.add_space(8.0);
+                    ui.label(weak(message));
                 }
             });
         });
@@ -1112,9 +1113,8 @@ impl App {
                 save = !removing && !picked && widgets::ghost_button(ui, "Save list…").clicked();
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     if let Some(job) = &self.job {
-                        let p = job.progress.lock().unwrap().clone();
                         ui.spinner();
-                        ui.label(format!("{}… {}", p.stage, describe(&p).1));
+                        ui.add(egui::Label::new(job.line()).truncate());
                     } else if !self.ticked.is_empty() {
                         let text = format!("{} ticked, {}", count(self.ticked.len(), "file"), size(bytes));
                         ui.label(RichText::new(text).font(theme::semibold(14.0)));
@@ -1258,10 +1258,19 @@ fn run_scan(
     folders: Vec<PathBuf>,
     settings: &Settings,
     memory: &Memory,
+    steps: &Mutex<Steps>,
     cancel: &AtomicBool,
     progress: &(dyn Fn(Progress) + Sync),
 ) -> Outcome {
     let started = Instant::now();
+    let mut step = started;
+    // What the step found, and how long it took.
+    let mut finish = |found: String| {
+        let took = std::mem::replace(&mut step, Instant::now()).elapsed();
+        let time = if took.as_secs() > 0 { format!(" in {}", progress::clock(took)) } else { String::new() };
+        steps.lock().unwrap().finish(found + &time);
+    };
+    let groups = |n: usize| if n == 0 { "nothing found".into() } else { count(n, "group") };
     let (options, skip) = (settings.scan_options(), settings.skip());
     let listing = match scan::list_folders(&folders, options, &skip, cancel, &mut |p| progress(p)) {
         Ok(listing) => listing,
@@ -1270,17 +1279,21 @@ fn run_scan(
     let mut results = Results::new(folders, listing.files, listing.problems);
     results.skipped = (listing.skipped_files.len(), listing.skipped_folders.len());
     results.listed_with = Some((options, skip));
+    finish(count(results.files.len(), "file"));
     if settings.exact {
         let found = content::find(&results.files, cancel, progress);
         results.set_exact(found);
+        finish(groups(results.exact.len()));
     }
     if settings.names {
         let options = settings.name_options();
         results.set_names(names::find(&results.files, options, cancel, progress), options);
+        finish(groups(results.names.len()));
     }
     for tab in Tab::LOOKS {
         if let Some(percent) = settings.look_percent(tab) {
             results.set_look(tab, memory.find(tab, &results.files, percent, cancel, progress), percent);
+            finish(groups(results.groups(tab)));
         }
     }
     results.elapsed = started.elapsed();
@@ -1359,19 +1372,6 @@ impl eframe::App for App {
         self.skip_window(&ctx, frame);
         self.update_window(&ctx);
     }
-}
-
-/// How far along (if known), and in words.
-fn describe(p: &Progress) -> (Option<f32>, String) {
-    if p.total == 0 {
-        return (None, if p.done > 0 { format!("{} so far", count(p.done as usize, "file")) } else { String::new() });
-    }
-    let text = if p.bytes {
-        format!("{} of {}", size(p.done), size(p.total))
-    } else {
-        format!("{} of {}", number(p.done as usize), number(p.total as usize))
-    };
-    (Some((p.done as f32 / p.total as f32).min(1.0)), text)
 }
 
 /// "12,345"
