@@ -10,6 +10,9 @@ use crate::preview::{self, Content, Layout, Preview};
 use crate::system;
 use crate::video;
 
+pub(super) const LOOK_HINT: &str =
+    "How alike the files look. Unrelated ones are near 0%.\nThe sound of videos isn't compared.";
+
 /// Work for the background thread. The newest is done first.
 enum Request {
     Preview(FileEntry),
@@ -437,8 +440,8 @@ impl App {
         let alike = r.similar(self.tab).get(group).filter(|_| !picked).map(|g| {
             let least = if files.len() > 2 { "At least " } else { "" };
             let percent = export::percent(g.score);
-            if self.tab == Tab::Photos {
-                (format!("{least}{percent} alike"), "How alike the photos look. Unrelated photos are near 0%.")
+            if Tab::LOOKS.contains(&self.tab) {
+                (format!("{least}{percent} alike"), LOOK_HINT)
             } else {
                 (format!("Names {percent} alike"), "The two names least alike in this group. Only names were compared.")
             }
@@ -623,7 +626,7 @@ impl App {
         let tick_rect = Rect::from_min_max(Pos2::new(right - 82.0, inner.top()), Pos2::new(right, inner.top() + 22.0));
         let mut pills = vec![(letter(k), c.accent, c.app_bg)];
         // In a group of two the top line says it all.
-        if matches!(self.tab, Tab::Photos | Tab::Picked)
+        if matches!(self.tab, Tab::Photos | Tab::Videos | Tab::Picked)
             && k > 0
             && files.len() > 2
             && let Some(score) = self.memory.alike(&r.files[files[0]], file)

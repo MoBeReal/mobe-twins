@@ -1,12 +1,14 @@
-//! MoBe Twins: finds duplicate files in one or more folders, by exact content, similar names and
-//! similar photos.
+//! MoBe Twins: finds duplicate files in one or more folders, by exact content, similar names,
+//! similar photos and similar videos.
 
 pub mod app;
+pub mod clips;
 pub mod content;
 #[cfg(windows)]
 pub mod context_menu;
 pub mod documents;
 pub mod export;
+pub mod look;
 pub mod names;
 pub mod photos;
 pub mod preview;

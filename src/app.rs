@@ -18,9 +18,11 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
 use serde::{Deserialize, Serialize};
 
+use crate::clips;
 use crate::content::{self, ExactGroup};
+use crate::look::LookResult;
 use crate::names::{self, NameOptions, NameResult, SimilarGroup, TypeMatch};
-use crate::photos::{self, PhotoResult};
+use crate::photos;
 use crate::remove::{self, Removal};
 use crate::scan::{self, FileEntry, ScanOptions};
 use crate::single_instance::{self, Listener, Request};
@@ -47,6 +49,9 @@ struct Settings {
     photos: bool,
     /// How alike photos must be, in percent.
     photo_percent: u32,
+    videos: bool,
+    /// How alike videos must be, in percent.
+    video_percent: u32,
     /// How alike names must be, in percent.
     min_percent: u32,
     same_numbers: bool,
@@ -81,6 +86,9 @@ impl Default for Settings {
             names: true,
             photos: false,
             photo_percent: 70,
+            videos: false,
+            // Unrelated videos stay below 10%. Copies with fewer frames a second can be near 60%.
+            video_percent: 60,
             min_percent: 85,
             same_numbers: true,
             file_types: TypeMatch::SameKind,
@@ -105,6 +113,15 @@ impl Settings {
     fn scan_options(&self) -> ScanOptions {
         ScanOptions { subfolders: self.subfolders, skip_hidden: self.skip_hidden }
     }
+    /// How alike the files on the tab with photos or videos must be, in percent. `None` if
+    /// they aren't compared.
+    fn look_percent(&self, tab: Tab) -> Option<u32> {
+        match tab {
+            Tab::Photos => self.photos.then_some(self.photo_percent),
+            Tab::Videos => self.videos.then_some(self.video_percent),
+            Tab::Exact | Tab::Names | Tab::Picked => None,
+        }
+    }
     fn name_options(&self) -> NameOptions {
         NameOptions {
             min_score: self.min_percent as f64 / 100.0,
@@ -118,8 +135,8 @@ enum Outcome {
     Scanned(Box<Results>),
     /// The names were compared again after a setting changed.
     Names(NameResult, NameOptions),
-    /// The same for photos, with how alike they had to be, in percent.
-    Photos(PhotoResult, u32),
+    /// The same for the tab with photos or videos, with how alike they had to be, in percent.
+    Look(Tab, LookResult, u32),
     Removed(Removal),
     Failed(String),
     Canceled,
@@ -137,8 +154,49 @@ pub enum Wake {
 enum JobKind {
     Scan,
     Names,
-    Photos,
+    /// Photos or videos.
+    Look,
     Remove,
+}
+
+/// Fingerprints of photos and videos that were read before.
+#[derive(Clone)]
+struct Memory {
+    photos: Arc<photos::Memory>,
+    videos: Arc<clips::Memory>,
+}
+
+impl Memory {
+    fn new() -> Self {
+        let folder = eframe::storage_dir(APP_NAME).filter(|_| !cfg!(test));
+        let file = |name: &str| folder.as_ref().map(|d| d.join(name));
+        Self {
+            photos: Arc::new(photos::Memory::new(file("photo-fingerprints.bin"))),
+            videos: Arc::new(clips::Memory::new(file("video-fingerprints.bin"))),
+        }
+    }
+
+    /// How alike two photos or two videos look, if both were read before.
+    fn alike(&self, a: &FileEntry, b: &FileEntry) -> Option<f64> {
+        self.photos.alike(a, b).or_else(|| self.videos.alike(a, b))
+    }
+
+    /// Finds the similar files of the tab with photos or the one with videos.
+    fn find(
+        &self,
+        tab: Tab,
+        files: &[FileEntry],
+        percent: u32,
+        cancel: &AtomicBool,
+        progress: &(dyn Fn(Progress) + Sync),
+    ) -> LookResult {
+        let min_score = percent as f64 / 100.0;
+        match tab {
+            Tab::Photos => photos::find(files, min_score, &self.photos, cancel, progress),
+            Tab::Videos => clips::find(files, min_score, &self.videos, cancel, progress),
+            Tab::Exact | Tab::Names | Tab::Picked => LookResult::default(),
+        }
+    }
 }
 
 /// The work running in the background. At most one at a time.
@@ -165,8 +223,7 @@ pub struct App {
     context_menu: bool,
     /// The app is about to quit, once no files are being moved.
     quitting: bool,
-    /// Fingerprints of photos that were read before.
-    memory: Arc<photos::Memory>,
+    memory: Memory,
     job: Option<Job>,
     next_id: u64,
     /// The folders to scan, in the order they were added.
@@ -245,9 +302,7 @@ impl App {
             #[cfg(windows)]
             context_menu: !cfg!(test) && crate::context_menu::is_registered(),
             quitting: false,
-            memory: Arc::new(photos::Memory::new(
-                eframe::storage_dir(APP_NAME).filter(|_| !cfg!(test)).map(|d| d.join("photo-fingerprints.bin")),
-            )),
+            memory: Memory::new(),
             job: None,
             next_id: 0,
             folders,
@@ -467,26 +522,29 @@ impl App {
         self.scrolls.clear();
     }
 
-    /// Compares the names and photos again if their settings changed, without reading the
+    /// Compares the names, photos and videos again if their settings changed, without reading the
     /// folder again.
     fn match_again(&mut self, ctx: &egui::Context) {
         let Some(results) = &self.results else { return };
-        if self.job.as_ref().is_some_and(|j| !matches!(j.kind, JobKind::Names | JobKind::Photos)) {
+        if self.job.as_ref().is_some_and(|j| !matches!(j.kind, JobKind::Names | JobKind::Look)) {
             return;
         }
         let files = results.files.clone();
         let options = self.settings.name_options();
-        let percent = self.settings.photo_percent;
+        let to_look = Tab::LOOKS.into_iter().find_map(|tab| {
+            let percent = self.settings.look_percent(tab)?;
+            (results.look(tab).with != Some(percent)).then_some((tab, percent))
+        });
         if self.settings.names && results.names_with != Some(options) {
             self.start(ctx, JobKind::Names, move |cancel, progress| {
                 let found = names::find(&files, options, cancel, progress);
                 if cancel.load(Ordering::Relaxed) { Outcome::Canceled } else { Outcome::Names(found, options) }
             });
-        } else if self.settings.photos && results.photos_with != Some(percent) {
+        } else if let Some((tab, percent)) = to_look {
             let memory = self.memory.clone();
-            self.start(ctx, JobKind::Photos, move |cancel, progress| {
-                let found = photos::find(&files, percent as f64 / 100.0, &memory, cancel, progress);
-                if cancel.load(Ordering::Relaxed) { Outcome::Canceled } else { Outcome::Photos(found, percent) }
+            self.start(ctx, JobKind::Look, move |cancel, progress| {
+                let found = memory.find(tab, &files, percent, cancel, progress);
+                if cancel.load(Ordering::Relaxed) { Outcome::Canceled } else { Outcome::Look(tab, found, percent) }
             });
         } else {
             // Switched off, or back to what the results were made with.
@@ -546,7 +604,8 @@ impl App {
                         self.tab = tabs.find(|t| shown(*t) > 0).unwrap_or(match &self.settings {
                             s if s.exact => Tab::Exact,
                             s if s.names => Tab::Names,
-                            _ => Tab::Photos,
+                            s if s.photos => Tab::Photos,
+                            _ => Tab::Videos,
                         });
                     }
                     self.results = Some(*results);
@@ -565,9 +624,9 @@ impl App {
                     }
                     self.match_again(ctx);
                 }
-                Outcome::Photos(found, percent) => {
+                Outcome::Look(tab, found, percent) => {
                     if let Some(results) = &mut self.results {
-                        results.set_photos(found, percent);
+                        results.set_look(tab, found, percent);
                         let shown = results.grouped_files();
                         self.ticked.retain(|i| shown.contains(i));
                     }
@@ -686,13 +745,12 @@ impl App {
         else {
             return;
         };
-        let names = results.shown(Tab::Names, self.settings.hide_exact_in_names);
-        let photos = results.shown(Tab::Photos, self.settings.hide_exact_in_names);
-        self.message =
-            Some(match std::fs::write(&path, export::csv(&results.files, &results.exact, &names, &photos)) {
-                Ok(()) => format!("List saved to {}.", path.display()),
-                Err(e) => format!("The list could not be saved: {e}"),
-            });
+        let similar = [Tab::Names, Tab::Photos, Tab::Videos]
+            .map(|tab| (tab.label(), results.shown(tab, self.settings.hide_exact_in_names)));
+        self.message = Some(match std::fs::write(&path, export::csv(&results.files, &results.exact, &similar)) {
+            Ok(()) => format!("List saved to {}.", path.display()),
+            Err(e) => format!("The list could not be saved: {e}"),
+        });
     }
 
     // ----- parts of the window -----
@@ -730,7 +788,8 @@ impl App {
             self.folder_list(ui);
             if !self.folders.is_empty() {
                 let scanning = self.scanning();
-                let nothing_on = !self.settings.exact && !self.settings.names && !self.settings.photos;
+                let s = &self.settings;
+                let nothing_on = !s.exact && !s.names && !s.photos && !s.videos;
                 if scanning {
                     if wide(ui, "Stop", false) {
                         self.cancel();
@@ -786,7 +845,7 @@ impl App {
                     format!("At least {}% alike", s.min_percent)
                 };
                 ui.label(alike);
-                let slider = percent_slider(ui, &mut s.min_percent).on_hover_text(
+                let slider = percent_slider(ui, &mut s.min_percent, 60).on_hover_text(
                     "Lower finds more, but also more names that only look alike.\nCopy marks such as (1), \
                          - Copy and Copie de are always ignored, and so are capitals and accents.",
                 );
@@ -830,9 +889,29 @@ impl App {
             ui.indent("photos", |ui| {
                 ui.add_space(4.0);
                 ui.label(format!("At least {}% alike", s.photo_percent));
-                let slider = percent_slider(ui, &mut s.photo_percent).on_hover_text(
+                let slider = percent_slider(ui, &mut s.photo_percent, 60).on_hover_text(
                     "Lower also finds cropped copies and photos taken right after each other,\nbut also more photos \
                      that only look alike.",
+                );
+                changed |= slider.drag_stopped() || (slider.changed() && !slider.dragged());
+            });
+        }
+
+        ui.add_space(4.0);
+        changed |= widgets::checkbox(ui, &mut s.videos, "Similar videos")
+            .on_hover_text(
+                "Finds copies that were made smaller, compressed or saved in another format.\nEvery video has to be \
+                 read once, which can take a few seconds each.",
+            )
+            .changed();
+        explain(ui, "Videos that look alike, whatever the name");
+        if s.videos {
+            ui.indent("videos", |ui| {
+                ui.add_space(4.0);
+                ui.label(format!("At least {}% alike", s.video_percent));
+                let slider = percent_slider(ui, &mut s.video_percent, 40).on_hover_text(
+                    "Lower also finds copies that lack more of their end, but also more videos that only look \
+                     alike.\nThe sound isn't compared.",
                 );
                 changed |= slider.drag_stopped() || (slider.changed() && !slider.dragged());
             });
@@ -1161,15 +1240,15 @@ impl App {
     }
 }
 
-/// A slider for how alike things must be.
-fn percent_slider(ui: &mut Ui, percent: &mut u32) -> egui::Response {
+/// A slider for how alike things must be, from `least` percent on.
+fn percent_slider(ui: &mut Ui, percent: &mut u32, least: u32) -> egui::Response {
     ui.scope(|ui| {
         let track = widgets::blend(theme::p().border, theme::p().text_3, 0.35);
         ui.visuals_mut().widgets.inactive.bg_fill = track;
         ui.visuals_mut().widgets.hovered.bg_fill = track;
         ui.visuals_mut().selection.bg_fill = theme::p().accent;
         ui.spacing_mut().slider_width = ui.available_width() - 8.0;
-        ui.add(egui::Slider::new(percent, 60..=100).show_value(false).trailing_fill(true))
+        ui.add(egui::Slider::new(percent, least..=100).show_value(false).trailing_fill(true))
     })
     .inner
 }
@@ -1178,7 +1257,7 @@ fn percent_slider(ui: &mut Ui, percent: &mut u32) -> egui::Response {
 fn run_scan(
     folders: Vec<PathBuf>,
     settings: &Settings,
-    memory: &photos::Memory,
+    memory: &Memory,
     cancel: &AtomicBool,
     progress: &(dyn Fn(Progress) + Sync),
 ) -> Outcome {
@@ -1199,10 +1278,10 @@ fn run_scan(
         let options = settings.name_options();
         results.set_names(names::find(&results.files, options, cancel, progress), options);
     }
-    if settings.photos {
-        let percent = settings.photo_percent;
-        let found = photos::find(&results.files, percent as f64 / 100.0, memory, cancel, progress);
-        results.set_photos(found, percent);
+    for tab in Tab::LOOKS {
+        if let Some(percent) = settings.look_percent(tab) {
+            results.set_look(tab, memory.find(tab, &results.files, percent, cancel, progress), percent);
+        }
     }
     results.elapsed = started.elapsed();
     if cancel.load(Ordering::Relaxed) { Outcome::Canceled } else { Outcome::Scanned(Box::new(results)) }

@@ -12,18 +12,17 @@
 //!
 //! Reading the pictures takes nearly all of the time, so fingerprints are remembered.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use image::RgbaImage;
-use rayon::prelude::*;
 
 use crate::Progress;
-use crate::names::{MAX_PAIRS, Pair, SimilarGroup, cluster};
+use crate::look::{self, Fingerprint, LookResult, Reading};
 use crate::preview::{self, PICTURES};
 use crate::scan::FileEntry;
+
+pub type Memory = look::Memory<Print>;
 
 /// Read through Windows, if it has the codec.
 const WITH_WINDOWS: [&str; 12] =
@@ -55,19 +54,10 @@ pub struct Print {
 
 const PLAIN: Print = Print { bits: [0; 4], clear: [0; 4], shape: 0.0 };
 
-#[derive(Default, Debug)]
-pub struct PhotoResult {
-    pub groups: Vec<SimilarGroup>,
-    pub cut_short: bool,
-    pub problems: Vec<String>,
-    /// Online-only files left out so they aren't downloaded.
-    pub online_only: usize,
-}
-
 fn is_photo(file: &FileEntry) -> bool {
     let extension = file.path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
     let e = extension.as_str();
-    !file.name.is_empty() && e != "ico" && (PICTURES.contains(&e) || WITH_WINDOWS.contains(&e))
+    e != "ico" && (PICTURES.contains(&e) || WITH_WINDOWS.contains(&e))
 }
 
 /// Finds the photos that are at least `min_score` alike (0.0 to 1.0).
@@ -77,100 +67,33 @@ pub fn find(
     memory: &Memory,
     cancel: &AtomicBool,
     progress: &(dyn Fn(Progress) + Sync),
-) -> PhotoResult {
-    let mut out = PhotoResult::default();
-    let mut photos: Vec<usize> = (0..files.len()).filter(|&i| is_photo(&files[i])).collect();
-    photos.retain(|&i| {
-        out.online_only += files[i].online_only as usize;
-        !files[i].online_only
-    });
-
-    let done = AtomicUsize::new(0);
-    let total = photos.len() as u64;
-    let problems = Mutex::new(Vec::new());
-    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .start_handler(|_| preview::init_thread())
-        .build()
-        .expect("threads can be started");
-    let prints: Vec<(usize, Print)> = pool.install(|| {
-        photos
-            .par_iter()
-            .with_max_len(1)
-            .filter_map(|&i| {
-                if cancel.load(Ordering::Relaxed) {
-                    return None;
-                }
-                let print = memory.get(&files[i], || {
-                    // A damaged file must not end the scan.
-                    std::panic::catch_unwind(|| read(&files[i].path)).ok().flatten()
-                });
-                let done = done.fetch_add(1, Ordering::Relaxed) as u64 + 1;
-                progress(Progress { stage: "Looking at photos", done, total, bytes: false });
-                if print.is_none() {
-                    let path = files[i].path.display();
-                    problems.lock().unwrap().push(format!("{path}: this picture can't be read, so it wasn't compared"));
-                }
-                Some((i, print?))
-            })
-            .collect()
-    });
-    memory.save();
-    out.problems = problems.into_inner().unwrap();
-    out.problems.sort();
-    if cancel.load(Ordering::Relaxed) {
-        return out;
-    }
-
-    // Exact copies have the same print. Comparing it once is enough.
-    let mut same: HashMap<[u8; PRINT], (Print, Vec<usize>)> = HashMap::new();
-    for (i, print) in prints.into_iter().filter(|(_, p)| p.shape > 0.0) {
-        same.entry(print.to_bytes()).or_insert((print, Vec::new())).1.push(i);
-    }
-    let mut keys: Vec<(Print, Vec<usize>)> = same.into_values().collect();
-    keys.sort_by(|a, b| a.1.cmp(&b.1));
-
-    let found = AtomicUsize::new(0);
-    let pairs: Vec<Pair> = (0..keys.len())
-        .into_par_iter()
-        .flat_map_iter(|a| {
-            let mut out = Vec::new();
-            if !cancel.load(Ordering::Relaxed) && found.load(Ordering::Relaxed) < MAX_PAIRS {
-                for b in a + 1..keys.len() {
-                    let score = alike(&keys[a].0, &keys[b].0);
-                    if score >= min_score {
-                        out.push(Pair { a: a as u32, b: b as u32, score: score as f32 });
-                    }
-                }
-                found.fetch_add(out.len(), Ordering::Relaxed);
-            }
-            out
-        })
-        .collect();
-    let files: Vec<Vec<usize>> = keys.into_iter().map(|(_, files)| files).collect();
-    out.groups = cluster(&files, pairs);
-    out.groups.sort_by(|a, b| a.files.cmp(&b.files));
-    out.cut_short = found.into_inner() >= MAX_PAIRS;
-    out
+) -> LookResult {
+    let reading = Reading {
+        stage: "Looking at photos",
+        problem: "this picture can't be read",
+        threads: std::thread::available_parallelism().map_or(2, |n| n.get()).min(8),
+        read: &read,
+    };
+    look::find(files, is_photo, reading, min_score, memory, cancel, progress)
 }
 
-/// How alike two pictures are, from 0.0 to 1.0.
-fn alike(a: &Print, b: &Print) -> f64 {
-    let ratio = a.shape / b.shape;
-    if !(1.0 / MAX_SHAPE..=MAX_SHAPE).contains(&ratio) {
-        return 0.0;
+/// Whether two ratios of width to height are close enough to be the same picture.
+pub(crate) fn same_shape(a: f32, b: f32) -> bool {
+    (1.0 / MAX_SHAPE..=MAX_SHAPE).contains(&(a / b))
+}
+
+impl Print {
+    /// How alike the pictures are, whatever their shapes. `None` if there is too little to
+    /// see in both of them.
+    pub(crate) fn bits_alike(&self, other: &Print) -> Option<f64> {
+        let (mut clear, mut different) = (0, 0);
+        for n in 0..4 {
+            let either = self.clear[n] | other.clear[n];
+            clear += either.count_ones();
+            different += ((self.bits[n] ^ other.bits[n]) & either).count_ones();
+        }
+        (clear >= MIN_CLEAR).then(|| (1.0 - 2.0 * different as f64 / clear as f64).max(0.0))
     }
-    let (mut clear, mut different) = (0, 0);
-    for n in 0..4 {
-        let either = a.clear[n] | b.clear[n];
-        clear += either.count_ones();
-        different += ((a.bits[n] ^ b.bits[n]) & either).count_ones();
-    }
-    if clear < MIN_CLEAR {
-        return 0.0;
-    }
-    (1.0 - 2.0 * different as f64 / clear as f64).max(0.0)
 }
 
 fn read(path: &Path) -> Option<Print> {
@@ -178,8 +101,7 @@ fn read(path: &Path) -> Option<Print> {
         let (w, h) = (image.width(), image.height());
         // Quick for the big step, then precise: the quick way is rough when little is left out.
         let image = if w.min(h) > 512 { image.thumbnail_exact(256, 256) } else { image };
-        let filter = image::imageops::FilterType::Triangle;
-        (image::imageops::resize(&image.to_rgba8(), SIDE as u32, SIDE as u32, filter), w, h)
+        (shrink(&image.to_rgba8()), w, h)
     };
     let (image, w, h) = match preview::read_picture(path) {
         Ok(image) => small(image),
@@ -188,8 +110,13 @@ fn read(path: &Path) -> Option<Print> {
     Some(if w.min(h) < MIN_SIDE { PLAIN } else { print(&image, w as f32 / h as f32) })
 }
 
+/// Makes a picture small enough for `print`.
+pub(crate) fn shrink(image: &RgbaImage) -> RgbaImage {
+    image::imageops::resize(image, SIDE as u32, SIDE as u32, image::imageops::FilterType::Triangle)
+}
+
 /// The fingerprint of a picture that was made `SIDE` × `SIDE` small.
-fn print(image: &RgbaImage, shape: f32) -> Print {
+pub(crate) fn print(image: &RgbaImage, shape: f32) -> Print {
     let grey: Vec<f32> = image
         .pixels()
         .map(|p| {
@@ -231,95 +158,37 @@ fn print(image: &RgbaImage, shape: f32) -> Print {
     Print { bits, clear, shape }
 }
 
-/// Fingerprints of photos that were read before, also in earlier scans. The file on the disk
-/// has no names or pictures in it: a photo is known by a hash of its path, size and date.
-pub struct Memory {
-    path: Option<PathBuf>,
-    known: Mutex<HashMap<[u8; 16], Print>>,
-    changed: AtomicBool,
-}
+/// Bytes of a stored fingerprint.
+pub(crate) const PRINT: usize = 32 + 32 + 4;
 
-/// First bytes of the file. The number changes when fingerprints are made in another way.
-const HEADER: &[u8; 8] = b"MBTPRNT1";
-const PRINT: usize = 32 + 32 + 4;
-const RECORD: usize = 16 + PRINT;
-/// About 80 MB. When there are more, it starts afresh.
-const MAX_KNOWN: usize = 1_000_000;
+impl Fingerprint for Print {
+    const HEADER: &'static [u8; 8] = b"MBTPRNT1";
 
-impl Print {
-    fn to_bytes(self) -> [u8; PRINT] {
-        let mut out = [0; PRINT];
-        for (n, word) in self.bits.iter().chain(&self.clear).enumerate() {
-            out[n * 8..][..8].copy_from_slice(&word.to_le_bytes());
+    fn alike(&self, other: &Self) -> Option<f64> {
+        // Empty pages and tiny pictures have no shape: they say nothing.
+        if self.shape <= 0.0 || other.shape <= 0.0 {
+            return None;
         }
-        out[64..].copy_from_slice(&self.shape.to_le_bytes());
-        out
+        let same = if same_shape(self.shape, other.shape) { self.bits_alike(other) } else { None };
+        Some(same.unwrap_or(0.0))
     }
 
-    fn from_bytes(bytes: &[u8]) -> Self {
-        let word = |n: usize| u64::from_le_bytes(bytes[n * 8..][..8].try_into().expect("8 bytes"));
-        Print {
+    fn write(&self, out: &mut Vec<u8>) {
+        for word in self.bits.iter().chain(&self.clear) {
+            out.extend(word.to_le_bytes());
+        }
+        out.extend(self.shape.to_le_bytes());
+    }
+
+    fn read(bytes: &mut &[u8]) -> Option<Self> {
+        let (this, rest) = bytes.split_first_chunk::<PRINT>()?;
+        *bytes = rest;
+        let word = |n: usize| u64::from_le_bytes(this[n * 8..][..8].try_into().expect("8 bytes"));
+        Some(Print {
             bits: std::array::from_fn(word),
             clear: std::array::from_fn(|n| word(n + 4)),
-            shape: f32::from_le_bytes(bytes[64..68].try_into().expect("4 bytes")),
-        }
-    }
-}
-
-impl Memory {
-    /// Remembers them in this file, or only while the app runs.
-    pub fn new(path: Option<PathBuf>) -> Self {
-        let mut known = HashMap::new();
-        let bytes = path.as_ref().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
-        if let Some(records) = bytes.strip_prefix(HEADER) {
-            for r in records.chunks_exact(RECORD) {
-                known.insert(r[..16].try_into().expect("16 bytes"), Print::from_bytes(&r[16..]));
-            }
-        }
-        Self { path, known: Mutex::new(known), changed: AtomicBool::new(false) }
-    }
-
-    fn get(&self, file: &FileEntry, read: impl FnOnce() -> Option<Print>) -> Option<Print> {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(file.path.as_os_str().as_encoded_bytes());
-        hasher.update(&file.size.to_le_bytes());
-        let modified = file.modified.and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok());
-        hasher.update(&modified.map_or(0, |d| d.as_nanos()).to_le_bytes());
-        let key: [u8; 16] = hasher.finalize().as_bytes()[..16].try_into().unwrap();
-        if let Some(print) = self.known.lock().unwrap().get(&key) {
-            return Some(*print);
-        }
-        let print = read()?;
-        self.known.lock().unwrap().insert(key, print);
-        self.changed.store(true, Ordering::Relaxed);
-        Some(print)
-    }
-
-    /// How alike two photos are, if both were read before.
-    pub fn alike(&self, a: &FileEntry, b: &FileEntry) -> Option<f64> {
-        let (a, b) = (self.get(a, || None)?, self.get(b, || None)?);
-        // Empty pages and tiny pictures have no shape: they say nothing.
-        (a.shape > 0.0 && b.shape > 0.0).then(|| alike(&a, &b))
-    }
-
-    fn save(&self) {
-        let Some(path) = &self.path else { return };
-        if !self.changed.swap(false, Ordering::Relaxed) {
-            return;
-        }
-        let mut known = self.known.lock().unwrap();
-        if known.len() > MAX_KNOWN {
-            known.clear();
-        }
-        let mut bytes = HEADER.to_vec();
-        for (key, print) in known.iter() {
-            bytes.extend(key);
-            bytes.extend(print.to_bytes());
-        }
-        // It only saves time, so a problem here is not worth a message.
-        let new = path.with_extension("new");
-        let _ = path.parent().map(std::fs::create_dir_all);
-        let _ = std::fs::write(&new, bytes).and_then(|()| std::fs::rename(&new, path));
+            shape: f32::from_le_bytes(this[64..].try_into().expect("4 bytes")),
+        })
     }
 }
 
@@ -352,7 +221,7 @@ mod tests {
         })
     }
 
-    fn find_in(dir: &Path, min_score: f64, memory: &Memory) -> (Vec<Vec<String>>, PhotoResult) {
+    fn find_in(dir: &Path, min_score: f64, memory: &Memory) -> (Vec<Vec<String>>, LookResult) {
         let options = ScanOptions { subfolders: true, skip_hidden: false };
         let files = list_files(dir, options, &Default::default(), &AtomicBool::new(false), &mut |_| {}).unwrap().files;
         let result = find(&files, min_score, memory, &AtomicBool::new(false), &|_| {});
@@ -398,7 +267,7 @@ mod tests {
         let before = find_in(&photos, 0.9, &Memory::new(Some(store.clone()))).0;
         assert_eq!(before, [["a.png", "b.bmp"]]);
         // Nothing in the file but the hashes and the prints.
-        assert_eq!(std::fs::metadata(&store).unwrap().len() as usize, HEADER.len() + 2 * RECORD);
+        assert_eq!(std::fs::metadata(&store).unwrap().len() as usize, 8 + 2 * (16 + PRINT));
 
         let memory = Memory::new(Some(store.clone()));
         let options = ScanOptions { subfolders: true, skip_hidden: false };

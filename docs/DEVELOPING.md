@@ -62,6 +62,25 @@ Reading the photos takes most of the time, so the fingerprints are kept in
 `photo-fingerprints.bin`, next to the settings in `%APPDATA%\MoBe Twins\data`. There are no
 names or pictures in it, and it can be deleted at any time.
 
+## How similar videos are found
+
+1. **Frames.** 8 to 15 frames are taken from each video, however long it is, and each gets a
+   fingerprint like a photo's. The time between two frames is a power of two (1/2, 1, 2, 4…
+   seconds), so videos that differ in length still have frames at the same times.
+2. **Score.** How alike the frames at the same times are, on average. If one video is shorter,
+   the score is lowered by as much: a copy without its last 20% is at most 80% alike. Frames
+   that can't be read, as in a download that was broken off, count as 0%.
+3. **Group.** Every video in a group is similar enough to every other one.
+
+On 17 real clips, copies that were compressed, made smaller or saved as MPEG-2 scored 57% to
+100%, and unrelated videos at most 7%. The low scores were fast videos saved with fewer frames
+a second, so the slider starts at 60%. It doesn't find copies that were turned, mirrored or
+cropped, or most of those that start later. The sound isn't compared, so two songs with the
+same still picture can match, and so can recordings by a fixed camera.
+
+The videos are read the same way as for the previews (see below), a few at a time. The
+fingerprints are kept in `video-fingerprints.bin`, next to those of the photos.
+
 ## Previews
 
 | File | Preview |
@@ -82,15 +101,17 @@ the PATH), those are used.
 ## Code
 
 * `src/scan.rs` lists the files. `src/skip.rs` is the skip list and `src/app/skip_ui.rs` its window.
-* `src/content.rs` finds exact copies and `src/names.rs` finds similar names,
-  and `src/photos.rs` finds similar photos.
+* `src/content.rs` finds exact copies, `src/names.rs` similar names, `src/photos.rs` similar
+  photos and `src/clips.rs` similar videos. `src/look.rs` has what the last two share, such as
+  remembering fingerprints.
 * `src/remove.rs` moves files and emptied folders to the Recycle Bin. `src/export.rs` writes the CSV file.
 * `src/app.rs` is the window, `src/app/results.rs` the list of results and
   `src/app/compare.rs` the Compare view and the keyboard shortcuts.
 * `src/app/pick.rs` compares files that were dropped or chosen, without a scan. It sets the scan's
   results aside (`swap_scan`) and shows the files as one group in the Compare view.
 * `src/preview.rs` makes the previews and `src/documents.rs` reads documents for
-  them. `src/video.rs` reads videos; its tests use the two clips in `assets/test`.
+  them. `src/video.rs` reads videos; its tests use `clip.mp4` and `turned.mp4` in
+  `assets/test`. The tests of `src/clips.rs` use the other clips there, which ffmpeg drew.
 * `src/context_menu.rs` is the entry in Explorer's right-click menu.
 * `src/tray.rs` is the tray icon and `src/single_instance.rs` makes sure only one copy runs.
 * `src/update.rs` finds, checks and installs updates, and `src/app/update_ui.rs` shows them.
