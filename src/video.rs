@@ -25,6 +25,9 @@ pub type Frame = (Vec<u8>, [usize; 2]);
 /// Longest side of a frame, in pixels.
 const MAX_SIDE: u32 = 640;
 
+/// Times are rounded in different ways. Less than this, in seconds, is no difference.
+const ROUNDING: f64 = 0.001;
+
 /// A video being read.
 pub enum Video {
     #[cfg(windows)]
@@ -58,7 +61,8 @@ impl Video {
         }
     }
 
-    /// The frame shown at this time.
+    /// The frame nearest to this time. The later one if two are just as near, however the
+    /// video is read, so that the frames of a video and of its copies match.
     pub fn frame(&self, seconds: f64) -> Option<Frame> {
         match self {
             #[cfg(windows)]
@@ -166,6 +170,8 @@ fn probe(path: &Path) -> Option<Info> {
 
 fn ffmpeg_frame(path: &Path, info: &Info, seconds: f64) -> Option<Frame> {
     let (width, height) = fit(info.width, info.height);
+    // ffmpeg gives the first frame from a time on.
+    let seconds = (seconds - 0.5 / info.rate.unwrap_or(25.0) + ROUNDING).max(0.0);
     let rgba = run("ffmpeg", |c| {
         c.args(["-v", "error", "-ss", &format!("{seconds:.3}"), "-i"]).arg(path).args([
             "-map",
@@ -198,7 +204,7 @@ pub mod media_foundation {
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
     use windows::core::{GUID, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, s, w};
 
-    use super::{Frame, Info, codec_name, fit};
+    use super::{Frame, Info, ROUNDING, codec_name, fit};
 
     const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
@@ -306,7 +312,8 @@ pub mod media_foundation {
                 return None;
             }
             let target = (seconds * SECOND) as i64;
-            let half_a_frame = (SECOND / self.info.rate.unwrap_or(25.0) / 2.0) as i64;
+            let half_a_frame = SECOND / self.info.rate.unwrap_or(25.0) / 2.0;
+            let earliest = target - (half_a_frame - ROUNDING * SECOND) as i64;
             // SAFETY: as above. The pointers are to variables that outlive the calls.
             unsafe {
                 self.reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(target)).ok()?;
@@ -319,7 +326,7 @@ pub mod media_foundation {
                     let end = flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0;
                     if sample.is_some() {
                         found = sample;
-                        if time + half_a_frame >= target {
+                        if time >= earliest {
                             break;
                         }
                     }

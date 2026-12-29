@@ -72,11 +72,11 @@ names or pictures in it, and it can be deleted at any time.
    that can't be read, as in a download that was broken off, count as 0%.
 3. **Group.** Every video in a group is similar enough to every other one.
 
-On 17 real clips, copies that were compressed, made smaller or saved as MPEG-2 scored 57% to
-100%, and unrelated videos at most 7%. The low scores were fast videos saved with fewer frames
-a second, so the slider starts at 60%. It doesn't find copies that were turned, mirrored or
-cropped, or most of those that start later. The sound isn't compared, so two songs with the
-same still picture can match, and so can recordings by a fixed camera.
+On 17 real clips read with ffmpeg, copies that were compressed, made smaller or saved as MPEG-2
+scored 57% to 100%, and unrelated videos at most 7%. The low scores were fast videos saved with
+fewer frames a second, so the slider starts at 60%. It doesn't find copies that were turned,
+mirrored or cropped, or most of those that start later. The sound isn't compared, so two songs
+with the same still picture can match, and so can recordings by a fixed camera.
 
 The videos are read the same way as for the previews (see below), a few at a time. The
 fingerprints are kept in `video-fingerprints.bin`, next to those of the photos.
